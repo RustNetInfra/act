@@ -12,7 +12,7 @@ use act_runner::MaskRegistry;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, mpsc};
 
-use crate::client::SchedulerClient;
+use crate::auth::{SessionClient, WorkerSessionError};
 
 /// Shared writer used by the stdio transport for log and completion frames.
 pub(crate) type SharedWriter = Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>>;
@@ -111,8 +111,7 @@ impl LogFlusher {
     /// Starts the flusher task for one lease attempt.
     pub(crate) fn spawn(
         mut receiver: mpsc::UnboundedReceiver<LogRecord>,
-        client: SchedulerClient,
-        worker_token: String,
+        session: SessionClient,
         lease_id: String,
     ) -> Self {
         let handle = tokio::spawn(async move {
@@ -127,18 +126,18 @@ impl LogFlusher {
                             Some(record) => {
                                 pending.push(record);
                                 if pending.len() >= MAX_BATCH {
-                                    flush_batch(&client, &worker_token, &lease_id, &mut pending).await;
+                                    flush_batch(&session, &lease_id, &mut pending).await;
                                 }
                             }
                             None => {
-                                flush_batch(&client, &worker_token, &lease_id, &mut pending).await;
+                                flush_batch(&session, &lease_id, &mut pending).await;
                                 break;
                             }
                         }
                     }
                     _ = ticker.tick() => {
                         if !pending.is_empty() {
-                            flush_batch(&client, &worker_token, &lease_id, &mut pending).await;
+                            flush_batch(&session, &lease_id, &mut pending).await;
                         }
                     }
                 }
@@ -189,22 +188,21 @@ impl StdioFlusher {
     }
 }
 
-async fn flush_batch(
-    client: &SchedulerClient,
-    worker_token: &str,
-    lease_id: &str,
-    pending: &mut Vec<LogRecord>,
-) {
+async fn flush_batch(session: &SessionClient, lease_id: &str, pending: &mut Vec<LogRecord>) {
     if pending.is_empty() {
         return;
     }
     let batch = std::mem::take(pending);
     for attempt in 0..3 {
-        match client
-            .send_logs(worker_token, lease_id, batch.clone())
-            .await
-        {
+        match session.send_logs(lease_id, batch.clone()).await {
             Ok(_) => return,
+            Err(WorkerSessionError::Revoked(message)) => {
+                eprintln!(
+                    "warning: dropping {} log records for {lease_id}: worker revoked: {message}",
+                    batch.len()
+                );
+                return;
+            }
             Err(error) => {
                 if attempt == 2 {
                     eprintln!(

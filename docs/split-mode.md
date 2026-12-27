@@ -103,6 +103,9 @@ act-scheduler submit \
 act-scheduler status --server http://192.168.1.10:8080 --token-file ./enrollment-token --run-id 1
 act-scheduler logs   --server http://192.168.1.10:8080 --token-file ./enrollment-token --run-id 1
 act-scheduler cancel --server http://192.168.1.10:8080 --token-file ./enrollment-token --run-id 1
+act-scheduler workers list   --server http://192.168.1.10:8080 --token-file ./enrollment-token
+act-scheduler workers rotate --server http://192.168.1.10:8080 --token-file ./enrollment-token worker-1
+act-scheduler workers revoke --server http://192.168.1.10:8080 --token-file ./enrollment-token worker-1
 ```
 
 `--token-file` keeps tokens out of process listings; environment variables
@@ -121,7 +124,11 @@ For private git repositories reachable by workers, use `--repo-url`,
 - `POST /api/v1/workers/register` requires the shared enrollment token and
   returns a per-worker bearer token. Log, renew, heartbeat, and completion
   calls authenticate with that worker token; run submission, status, logs, and
-  cancellation authenticate with the enrollment token.
+  cancellation authenticate with the enrollment token. Worker tokens are
+  persisted hashed in scheduler state and survive restarts.
+  `GET /api/v1/workers`, `POST /api/v1/workers/{id}/rotate-token`, and
+  `POST /api/v1/workers/{id}/revoke` (admin-authenticated; exposed as
+  `act-scheduler workers list|rotate|revoke`) administer worker credentials.
 - Leases carry a fencing `lease_id`. Completion or log uploads from a stale or
   wrong worker are rejected. Expired leases requeue the job up to
   `--max-attempts`; cancellation is delivered through renewal and heartbeat
@@ -157,9 +164,14 @@ For private git repositories reachable by workers, use `--repo-url`,
   HTTPS is required for those URLs.
 - Remote reusable workflows and container jobs require the worker to reach the
   relevant git/network/image sources and to have `--docker-host` configured.
-- The enrollment token doubles as the admin token; there is no per-worker
-  revocation or token rotation yet. Worker tokens are in memory only, so a
-  scheduler restart requires workers to re-register.
+- The enrollment token doubles as the admin token. Worker tokens are persisted
+  hashed in scheduler state and survive restart; `act-scheduler workers
+  rotate|revoke|list` administers them. Revoking an identity releases its active
+  leases using expiry semantics, and re-registration of the revoked worker ID is
+  rejected with HTTP 403. A worker that receives HTTP 401 from a scheduler
+  operation transparently re-registers once with the same ID unless its
+  identity is revoked. The enrollment token still permits registering a new
+  worker ID, so revoking an identity does not prevent a new ID.
 - Provisioned cloud instances are tracked in
   `<state-dir>/cloud-instances/*.json` and destroyed on startup if a previous
   scheduler process crashed while they were live, as long as the matching

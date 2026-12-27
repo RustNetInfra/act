@@ -302,6 +302,34 @@ runs:
 }
 
 #[test]
+fn marker_only_action_reports_mapping_error_at_next_line() {
+    for input in ["---", "---\n"] {
+        let error = parse_action(input)
+            .expect_err("marker-only action")
+            .to_string();
+        assert!(
+            error.contains("Line: 2 Column 1: Expected a mapping got scalar"),
+            "input={input:?}: {error}"
+        );
+    }
+    assert_eq!(parse_action("").unwrap_err().to_string(), "EOF");
+    assert_eq!(parse_action("   \n").unwrap_err().to_string(), "EOF");
+}
+
+#[test]
+fn action_binary_env_decodes_utf8() {
+    let yaml = "name: Binary\nruns:\n  using: docker\n  image: docker://alpine:3\n  env:\n    BIN: !!binary aGVsbG8=\n";
+    let action = parse_action(yaml).expect("binary env action");
+    assert_eq!(action.runs.env["BIN"], "hello");
+    let invalid = "name: Binary\nruns:\n  using: docker\n  image: docker://alpine:3\n  env:\n    BIN: !!binary not-base64\n";
+    let error = parse_action(invalid).unwrap_err().to_string();
+    assert!(
+        error.contains("yaml: !!binary value contains invalid base64 data"),
+        "{error}"
+    );
+}
+
+#[test]
 fn parse_action_errors() {
     assert!(parse_action("").is_err());
     assert!(parse_action("name: no runs").is_err());

@@ -22,6 +22,7 @@ Commands:
   status    Print run status as JSON
   logs      Print masked logs for a run
   cancel    Cancel a run
+  workers   List, rotate, or revoke worker identities
 
 Run `act-scheduler <command> --help` for command options.";
 
@@ -46,6 +47,7 @@ fn main() -> ExitCode {
         "status" => run_client_command(rest, ClientCommand::Status),
         "logs" => run_client_command(rest, ClientCommand::Logs),
         "cancel" => run_client_command(rest, ClientCommand::Cancel),
+        "workers" => run_workers_command(rest),
         other => {
             eprintln!("unknown command {other}\n\n{USAGE}");
             ExitCode::from(2)
@@ -655,6 +657,184 @@ fn run_client_command(args: &[String], command: ClientCommand) -> ExitCode {
                 if !output.ends_with('\n') {
                     println!();
                 }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+// --- workers ---
+
+const WORKERS_USAGE: &str = "\
+Usage: act-scheduler workers <subcommand> [options]
+
+Subcommands:
+  list              List registered workers
+  rotate WORKER_ID  Rotate one worker bearer token
+  revoke WORKER_ID  Revoke one worker identity and release its leases
+
+Options:
+  --server URL                 Scheduler base URL (default: http://127.0.0.1:8080)
+  --token TOKEN                Admin token (or --token-file, ACT_SCHEDULER_TOKEN)
+  --token-file FILE            Read the admin token from a file
+  --ca-cert FILE               PEM CA certificate/bundle for scheduler TLS
+  --tls-fingerprint HEX        Pinned SHA-256 fingerprint of scheduler certificate
+  --insecure-tls               Accept any scheduler certificate (lab/test only)
+  -h, --help                   Print this help";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkersCommand {
+    List,
+    Rotate(String),
+    Revoke(String),
+}
+
+struct WorkersArgs {
+    command: WorkersCommand,
+    server: String,
+    token: String,
+    tls: SchedulerClientTls,
+}
+
+fn parse_workers(args: &[String]) -> Result<WorkersArgs, String> {
+    let mut server = "http://127.0.0.1:8080".to_owned();
+    let mut token = String::new();
+    let mut token_file = None;
+    let mut tls = SchedulerClientTls::default();
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-h" || arg == "--help" {
+            println!("{WORKERS_USAGE}");
+            std::process::exit(0);
+        }
+        let (key, inline) = split_arg(arg);
+        match key.as_str() {
+            "--server" => server = take_value(args, &mut i, inline, "--server")?,
+            "--token" => token = take_value(args, &mut i, inline, "--token")?,
+            "--token-file" => {
+                token_file = Some(PathBuf::from(take_value(
+                    args,
+                    &mut i,
+                    inline,
+                    "--token-file",
+                )?));
+            }
+            "--ca-cert" => {
+                tls.ca_cert_path = Some(PathBuf::from(take_value(
+                    args,
+                    &mut i,
+                    inline,
+                    "--ca-cert",
+                )?));
+            }
+            "--tls-fingerprint" => {
+                tls.tls_fingerprint = Some(take_value(args, &mut i, inline, "--tls-fingerprint")?);
+            }
+            "--insecure-tls" => tls.insecure_tls = true,
+            other if other.starts_with('-') => return Err(format!("unknown argument {other}")),
+            _ => positionals.push(arg.clone()),
+        }
+        i += 1;
+    }
+    let command = match positionals.first().map(String::as_str) {
+        Some("list") if positionals.len() == 1 => WorkersCommand::List,
+        Some("rotate") if positionals.len() == 2 => WorkersCommand::Rotate(positionals[1].clone()),
+        Some("revoke") if positionals.len() == 2 => WorkersCommand::Revoke(positionals[1].clone()),
+        Some("list") | Some("rotate") | Some("revoke") => {
+            return Err(format!("invalid workers arguments\n\n{WORKERS_USAGE}"));
+        }
+        _ => return Err(format!("unknown workers subcommand\n\n{WORKERS_USAGE}")),
+    };
+    let token = resolve_token(
+        (!token.is_empty()).then_some(token),
+        token_file,
+        "ACT_SCHEDULER_TOKEN",
+    )?
+    .ok_or_else(|| "--token, --token-file or ACT_SCHEDULER_TOKEN is required".to_owned())?;
+    Ok(WorkersArgs {
+        command,
+        server,
+        token,
+        tls,
+    })
+}
+
+fn render_workers_list(workers: &[act_protocol::WorkerSummary]) -> String {
+    if workers.is_empty() {
+        return "no workers".to_owned();
+    }
+    workers
+        .iter()
+        .map(|worker| {
+            format!(
+                "{}\trevoked={}\tgeneration={}\tactive_leases={}\tos={}\tarch={}\tcapacity={}",
+                worker.worker_id,
+                worker.revoked,
+                worker.token_generation,
+                worker.active_leases,
+                worker.os,
+                worker.arch,
+                worker.capacity
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn run_workers_command(args: &[String]) -> ExitCode {
+    let parsed = match parse_workers(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
+    runtime.block_on(async move {
+        let client = match SchedulerClient::with_tls(&parsed.server, parsed.token, &parsed.tls) {
+            Ok(client) => client,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::from(1);
+            }
+        };
+        let result: Result<String, String> = match parsed.command {
+            WorkersCommand::List => client
+                .list_workers()
+                .await
+                .map(|response| render_workers_list(&response.workers))
+                .map_err(|error| error.to_string()),
+            WorkersCommand::Rotate(worker_id) => client
+                .rotate_worker_token(&worker_id)
+                .await
+                .map(|rotation| {
+                    format!(
+                        "worker {} token {}",
+                        rotation.worker_id, rotation.worker_token
+                    )
+                })
+                .map_err(|error| error.to_string()),
+            WorkersCommand::Revoke(worker_id) => client
+                .revoke_worker(&worker_id)
+                .await
+                .map(|summary| format!("worker {} revoked", summary.worker_id))
+                .map_err(|error| error.to_string()),
+        };
+        match result {
+            Ok(output) => {
+                println!("{output}");
                 ExitCode::SUCCESS
             }
             Err(error) => {

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use act_protocol::{
     ErrorBody, HeartbeatRequest, HeartbeatResponse, JobCompletion, LeaseRequest, LeaseResponse,
     LogBatch, LogBatchResponse, PROTOCOL_VERSION, RenewRequest, RenewResponse, RunLogsResponse,
-    RunStatusResponse, SubmitRunRequest, SubmitRunResponse, WorkerRegistration,
-    WorkerRegistrationResponse, ensure_version,
+    RunStatusResponse, SubmitRunRequest, SubmitRunResponse, WorkerListResponse, WorkerRegistration,
+    WorkerRegistrationResponse, WorkerSummary, WorkerTokenRotation, ensure_version,
 };
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -19,7 +19,8 @@ use tokio::sync::Notify;
 
 use crate::services::SharedRuntimeAccess;
 use crate::state::{
-    LeaseOpError, SchedulerState, StateSnapshot, Timing, now_unix_ms, random_id, tokens_match,
+    LeaseOpError, SchedulerState, StateSnapshot, Timing, WorkerOpError, now_unix_ms, random_id,
+    tokens_match,
 };
 
 /// Runtime configuration that service handlers need.
@@ -183,12 +184,25 @@ fn check_protocol(version: u32) -> Result<(), ApiError> {
     ensure_version(version).map_err(|error| ApiError::bad_request(error.to_string()))
 }
 
+fn worker_op_error(error: WorkerOpError) -> ApiError {
+    match error {
+        WorkerOpError::NotFound => ApiError::not_found("worker not found"),
+        WorkerOpError::Revoked => ApiError::forbidden("worker is revoked"),
+    }
+}
+
 /// Builds the scheduler router.
 pub(crate) fn router(app: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route("/api/v1/workers/register", post(register))
+        .route("/api/v1/workers", get(list_workers))
         .route("/api/v1/workers/{worker_id}/heartbeat", post(heartbeat))
+        .route(
+            "/api/v1/workers/{worker_id}/rotate-token",
+            post(rotate_worker_token),
+        )
+        .route("/api/v1/workers/{worker_id}/revoke", post(revoke_worker))
         .route("/api/v1/jobs/lease", post(lease))
         .route("/api/v1/leases/{lease_id}/renew", post(renew))
         .route("/api/v1/leases/{lease_id}/logs", post(upload_logs))
@@ -218,18 +232,72 @@ async fn register(
         return Err(ApiError::bad_request("worker_id is required"));
     }
     let token = format!("{}{}", random_id(), random_id());
-    let mut state = app.lock()?;
-    state.register_worker(&registration, token.clone());
-    let response = WorkerRegistrationResponse {
-        worker_id: registration.worker_id.clone(),
-        worker_token: token,
-        protocol_version: PROTOCOL_VERSION,
-        heartbeat_interval_ms: app.settings.heartbeat_interval_ms,
-        lease_ttl_ms: app.settings.lease_ttl_ms,
-        poll_timeout_ms: app.settings.poll_timeout_ms,
+    let (response, snapshot) = {
+        let mut state = app.lock()?;
+        state
+            .register_worker(&registration, token.clone(), now_unix_ms())
+            .map_err(worker_op_error)?;
+        let response = WorkerRegistrationResponse {
+            worker_id: registration.worker_id.clone(),
+            worker_token: token,
+            protocol_version: PROTOCOL_VERSION,
+            heartbeat_interval_ms: app.settings.heartbeat_interval_ms,
+            lease_ttl_ms: app.settings.lease_ttl_ms,
+            poll_timeout_ms: app.settings.poll_timeout_ms,
+        };
+        (response, state.snapshot())
     };
+    app.persist(snapshot);
     println!("worker registered: {}", registration.worker_id);
     Ok(Json(response))
+}
+
+async fn list_workers(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<WorkerListResponse>, ApiError> {
+    require_admin(&app, &headers)?;
+    let state = app.lock()?;
+    Ok(Json(WorkerListResponse {
+        workers: state.workers_summary(),
+    }))
+}
+
+async fn rotate_worker_token(
+    State(app): State<Arc<AppState>>,
+    AxumPath(worker_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<WorkerTokenRotation>, ApiError> {
+    require_admin(&app, &headers)?;
+    let token = format!("{}{}", random_id(), random_id());
+    let (rotation, snapshot) = {
+        let mut state = app.lock()?;
+        let rotation = state
+            .rotate_worker_token(&worker_id, token, now_unix_ms())
+            .map_err(worker_op_error)?;
+        (rotation, state.snapshot())
+    };
+    app.persist(snapshot);
+    println!("worker token rotated: {worker_id}");
+    Ok(Json(rotation))
+}
+
+async fn revoke_worker(
+    State(app): State<Arc<AppState>>,
+    AxumPath(worker_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<WorkerSummary>, ApiError> {
+    require_admin(&app, &headers)?;
+    let (summary, snapshot) = {
+        let mut state = app.lock()?;
+        let summary = state
+            .revoke_worker(&worker_id, &app.settings.timing(), now_unix_ms())
+            .map_err(worker_op_error)?;
+        (summary, state.snapshot())
+    };
+    app.persist(snapshot);
+    println!("worker revoked: {worker_id}");
+    Ok(Json(summary))
 }
 
 async fn heartbeat(

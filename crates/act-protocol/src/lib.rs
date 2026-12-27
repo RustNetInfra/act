@@ -570,6 +570,52 @@ pub struct ErrorBody {
     pub error: String,
 }
 
+/// Administrative view of one registered worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerSummary {
+    /// Stable worker identifier.
+    pub worker_id: String,
+    /// Worker operating system.
+    pub os: String,
+    /// Worker CPU architecture.
+    pub arch: String,
+    /// Advertised capability labels.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Advertised platform names.
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    /// Maximum concurrent jobs.
+    pub capacity: u32,
+    /// Number of currently active leases.
+    pub active_leases: usize,
+    /// Whether the worker identity has been revoked.
+    pub revoked: bool,
+    /// Monotonic token generation counter.
+    pub token_generation: u64,
+    /// Registration time in Unix milliseconds.
+    pub registered_at_ms: u64,
+    /// Revocation time in Unix milliseconds, when revoked.
+    #[serde(default)]
+    pub revoked_at_ms: Option<u64>,
+}
+
+/// Response returned by `GET /api/v1/workers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerListResponse {
+    /// Registered workers sorted by worker id.
+    pub workers: Vec<WorkerSummary>,
+}
+
+/// Response returned after rotating a worker bearer token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerTokenRotation {
+    /// Worker whose token was rotated.
+    pub worker_id: String,
+    /// Newly issued worker bearer token.
+    pub worker_token: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

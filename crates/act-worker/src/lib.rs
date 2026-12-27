@@ -7,6 +7,7 @@
 //! Container operations stay local to the worker; run-scoped configuration and
 //! secret values arrive through versioned [`act_protocol`] messages.
 
+mod auth;
 mod client;
 mod execute;
 mod sink;
@@ -25,6 +26,7 @@ use thiserror::Error;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::{SessionClient, WorkerAuth, WorkerSessionError};
 use crate::client::{SchedulerClient, WorkerClientError};
 use crate::execute::{report_completion, run_lease};
 
@@ -40,6 +42,9 @@ pub enum WorkerError {
     /// TLS client configuration is invalid or inconsistent with the server URL.
     #[error("TLS configuration error: {0}")]
     Tls(String),
+    /// The scheduler revoked this worker identity.
+    #[error("worker revoked: {0}")]
+    Revoked(String),
 }
 
 /// Operator-supplied worker node configuration.
@@ -175,23 +180,24 @@ impl Worker {
             platforms: self.options.platforms.keys().cloned().collect(),
             capacity: self.options.capacity.max(1),
         };
-        let registered = client
-            .register(&self.options.enrollment_token, &registration)
-            .await?;
+        let (auth, registered) =
+            WorkerAuth::register(client, self.options.enrollment_token.clone(), registration)
+                .await?;
         ensure_version(registered.protocol_version)?;
-        let worker_token = registered.worker_token;
+        let session = SessionClient::new(auth);
         let worker_id = registered.worker_id;
         let heartbeat_interval = Duration::from_millis(registered.heartbeat_interval_ms.max(50));
         let poll_timeout_ms = registered.poll_timeout_ms;
 
         let active: Arc<Mutex<HashMap<String, CancellationToken>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let revoked: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let heartbeat = spawn_heartbeat(
-            client.clone(),
-            worker_token.clone(),
+            session.clone(),
             worker_id,
             heartbeat_interval,
             Arc::clone(&active),
+            Arc::clone(&revoked),
             shutdown.clone(),
         );
 
@@ -200,11 +206,11 @@ impl Worker {
         for _ in 0..capacity {
             slots.spawn(slot_loop(
                 self.options.clone(),
-                client.clone(),
-                worker_token.clone(),
+                session.clone(),
                 active.clone(),
                 self.runtime.clone(),
                 poll_timeout_ms,
+                Arc::clone(&revoked),
                 shutdown.clone(),
             ));
         }
@@ -213,8 +219,25 @@ impl Worker {
         // Slots exit only after the shutdown token fires; make sure the
         // heartbeat task is stopped even if registration returned early.
         heartbeat.abort();
+        if let Some(message) = revoked.lock().ok().and_then(|guard| guard.clone()) {
+            return Err(WorkerError::Revoked(message));
+        }
         Ok(())
     }
+}
+
+fn mark_revoked(
+    revoked: &Arc<Mutex<Option<String>>>,
+    message: String,
+    shutdown: &CancellationToken,
+) {
+    if let Ok(mut guard) = revoked.lock()
+        && guard.is_none()
+    {
+        *guard = Some(message.clone());
+    }
+    eprintln!("worker revoked: {message}");
+    shutdown.cancel();
 }
 
 fn hostname() -> String {
@@ -224,11 +247,11 @@ fn hostname() -> String {
 }
 
 fn spawn_heartbeat(
-    client: SchedulerClient,
-    worker_token: String,
+    session: SessionClient,
     worker_id: String,
     interval: Duration,
     active: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    revoked: Arc<Mutex<Option<String>>>,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -239,7 +262,7 @@ fn spawn_heartbeat(
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = ticker.tick() => {
-                    match client.heartbeat(&worker_token, &worker_id).await {
+                    match session.heartbeat(&worker_id).await {
                         Ok(response) => {
                             for lease_id in response.cancelled_leases {
                                 let token = active
@@ -251,6 +274,10 @@ fn spawn_heartbeat(
                                 }
                             }
                         }
+                        Err(WorkerSessionError::Revoked(message)) => {
+                            mark_revoked(&revoked, message, &shutdown);
+                            break;
+                        }
                         Err(error) => eprintln!("warning: heartbeat failed: {error}"),
                     }
                 }
@@ -261,11 +288,11 @@ fn spawn_heartbeat(
 
 async fn slot_loop(
     options: WorkerOptions,
-    client: SchedulerClient,
-    worker_token: String,
+    session: SessionClient,
     active: Arc<Mutex<HashMap<String, CancellationToken>>>,
     runtime: Option<Arc<dyn ContainerRuntime>>,
     poll_timeout_ms: u64,
+    revoked: Arc<Mutex<Option<String>>>,
     shutdown: CancellationToken,
 ) {
     loop {
@@ -274,7 +301,7 @@ async fn slot_loop(
         }
         let lease_result = tokio::select! {
             _ = shutdown.cancelled() => break,
-            result = client.lease(&worker_token, poll_timeout_ms) => result,
+            result = session.lease(poll_timeout_ms) => result,
         };
         match lease_result {
             Ok(Some(lease)) => {
@@ -284,30 +311,37 @@ async fn slot_loop(
                 }
                 let lease_done = CancellationToken::new();
                 let renew = spawn_renew_loop(
-                    client.clone(),
-                    worker_token.clone(),
+                    session.clone(),
                     lease.lease_id.clone(),
                     lease.renew_after_ms,
                     job_cancel.clone(),
                     lease_done.clone(),
+                    Arc::clone(&revoked),
+                    shutdown.clone(),
                 );
                 let completion =
-                    run_lease(&options, &worker_token, runtime.clone(), &lease, job_cancel).await;
+                    run_lease(&options, &session, runtime.clone(), &lease, job_cancel).await;
                 lease_done.cancel();
                 let _ = renew.await;
                 if let Ok(mut map) = active.lock() {
                     map.remove(&lease.lease_id);
                 }
-                if let Err(error) =
-                    report_completion(&client, &worker_token, &lease.lease_id, &completion).await
-                {
-                    eprintln!(
+                match report_completion(&session, &lease.lease_id, &completion).await {
+                    Ok(()) => {}
+                    Err(WorkerSessionError::Revoked(message)) => {
+                        mark_revoked(&revoked, message, &shutdown);
+                    }
+                    Err(error) => eprintln!(
                         "warning: completion report failed for lease {}: {error}",
                         lease.lease_id
-                    );
+                    ),
                 }
             }
             Ok(None) => {}
+            Err(WorkerSessionError::Revoked(message)) => {
+                mark_revoked(&revoked, message, &shutdown);
+                break;
+            }
             Err(error) => {
                 if shutdown.is_cancelled() {
                     break;
@@ -320,12 +354,13 @@ async fn slot_loop(
 }
 
 fn spawn_renew_loop(
-    client: SchedulerClient,
-    worker_token: String,
+    session: SessionClient,
     lease_id: String,
     renew_after_ms: u64,
     job_cancel: CancellationToken,
     done: CancellationToken,
+    revoked: Arc<Mutex<Option<String>>>,
+    shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(renew_after_ms.max(50)));
@@ -335,15 +370,22 @@ fn spawn_renew_loop(
             tokio::select! {
                 _ = done.cancelled() => break,
                 _ = ticker.tick() => {
-                    match client.renew(&worker_token, &lease_id).await {
+                    match session.renew(&lease_id).await {
                         Ok(response) => {
                             if response.cancelled {
                                 job_cancel.cancel();
                             }
                         }
-                        Err(WorkerClientError::Rejected { status, .. })
-                            if status == reqwest::StatusCode::NOT_FOUND
-                                || status == reqwest::StatusCode::CONFLICT =>
+                        Err(WorkerSessionError::Revoked(message)) => {
+                            mark_revoked(&revoked, message, &shutdown);
+                            job_cancel.cancel();
+                            break;
+                        }
+                        Err(WorkerSessionError::Client(WorkerClientError::Rejected {
+                            status,
+                            ..
+                        })) if status == reqwest::StatusCode::NOT_FOUND
+                            || status == reqwest::StatusCode::CONFLICT =>
                         {
                             eprintln!(
                                 "warning: lease {lease_id} is no longer valid ({status}); cancelling attempt"

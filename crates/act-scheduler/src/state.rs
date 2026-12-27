@@ -4,16 +4,18 @@
 //! unfinished jobs as failed instead of resuming them without sensitive data.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use act_protocol::{
     CompletedJob, JobCompletion, JobLease, JobResultKind, JobSpec, JobState, JobStatusView,
     LogRecord, PROTOCOL_VERSION, RunLogsResponse, RunOptions, RunState, RunStatusResponse,
-    WorkerRegistration,
+    WorkerRegistration, WorkerSummary, WorkerTokenRotation,
 };
 use act_workflow::{WorkflowPlanner, parse_workflow};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::services::SharedRuntimeAccess;
 
@@ -29,6 +31,52 @@ pub(crate) fn tokens_match(provided: &str, expected: &str) -> bool {
         diff |= usize::from(left ^ right);
     }
     diff == 0
+}
+
+/// Returns the lowercase hex SHA-256 digest of a worker bearer token.
+fn token_hash(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Internal errors from worker administration operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkerOpError {
+    /// Unknown worker id.
+    NotFound,
+    /// Worker identity has been revoked.
+    Revoked,
+}
+
+impl fmt::Display for WorkerOpError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => formatter.write_str("worker not found"),
+            Self::Revoked => formatter.write_str("worker is revoked"),
+        }
+    }
+}
+
+/// Builds the administrative summary view for one worker.
+fn worker_summary(worker_id: &str, worker: &WorkerRecord) -> WorkerSummary {
+    WorkerSummary {
+        worker_id: worker_id.to_owned(),
+        os: worker.os.clone(),
+        arch: worker.arch.clone(),
+        labels: worker.labels.clone(),
+        platforms: worker.platforms.clone(),
+        capacity: worker.capacity,
+        active_leases: worker.active_leases.len(),
+        revoked: worker.revoked,
+        token_generation: worker.token_generation,
+        registered_at_ms: worker.registered_at_ms,
+        revoked_at_ms: worker.revoked_at_ms,
+    }
 }
 
 /// Current Unix time in milliseconds.
@@ -131,7 +179,7 @@ impl RunRecord {
 }
 
 /// One registered worker.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkerRecord {
     pub os: String,
     pub arch: String,
@@ -139,6 +187,11 @@ pub(crate) struct WorkerRecord {
     pub platforms: Vec<String>,
     pub capacity: u32,
     pub active_leases: BTreeSet<String>,
+    pub token_hash: Option<String>,
+    pub token_generation: u64,
+    pub revoked: bool,
+    pub registered_at_ms: u64,
+    pub revoked_at_ms: Option<u64>,
 }
 
 impl WorkerRecord {
@@ -206,11 +259,36 @@ struct PersistedRun {
     jobs: Vec<PersistedJob>,
 }
 
+/// Sanitized persisted worker record; never stores plaintext tokens or leases.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedWorker {
+    worker_id: String,
+    os: String,
+    arch: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    platforms: Vec<String>,
+    capacity: u32,
+    #[serde(default)]
+    token_sha256: Option<String>,
+    #[serde(default)]
+    token_generation: u64,
+    #[serde(default)]
+    revoked: bool,
+    #[serde(default)]
+    registered_at_ms: u64,
+    #[serde(default)]
+    revoked_at_ms: Option<u64>,
+}
+
 /// Persisted snapshot containing no secrets, options, or workflow source.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedState {
     next_run: u64,
     runs: Vec<PersistedRun>,
+    #[serde(default)]
+    workers: Vec<PersistedWorker>,
 }
 
 /// Immutable, already-sanitized persistence snapshot detached from live state.
@@ -328,6 +406,32 @@ impl SchedulerState {
             }
             state.runs.insert(record.run_id.clone(), record);
         }
+        for worker in persisted.workers {
+            let token_hash = if worker.revoked {
+                None
+            } else {
+                worker.token_sha256.filter(|hash| !hash.is_empty())
+            };
+            if let Some(hash) = &token_hash {
+                state.tokens.insert(hash.clone(), worker.worker_id.clone());
+            }
+            state.workers.insert(
+                worker.worker_id,
+                WorkerRecord {
+                    os: worker.os,
+                    arch: worker.arch,
+                    labels: worker.labels,
+                    platforms: worker.platforms,
+                    capacity: worker.capacity.max(1),
+                    active_leases: BTreeSet::new(),
+                    token_hash,
+                    token_generation: worker.token_generation,
+                    revoked: worker.revoked,
+                    registered_at_ms: worker.registered_at_ms,
+                    revoked_at_ms: worker.revoked_at_ms,
+                },
+            );
+        }
         Ok(state)
     }
 
@@ -369,6 +473,23 @@ impl SchedulerState {
                         }
                     })
                     .collect(),
+                workers: self
+                    .workers
+                    .iter()
+                    .map(|(worker_id, worker)| PersistedWorker {
+                        worker_id: worker_id.clone(),
+                        os: worker.os.clone(),
+                        arch: worker.arch.clone(),
+                        labels: worker.labels.clone(),
+                        platforms: worker.platforms.clone(),
+                        capacity: worker.capacity,
+                        token_sha256: worker.token_hash.clone(),
+                        token_generation: worker.token_generation,
+                        revoked: worker.revoked,
+                        registered_at_ms: worker.registered_at_ms,
+                        revoked_at_ms: worker.revoked_at_ms,
+                    })
+                    .collect(),
             },
         }
     }
@@ -381,37 +502,163 @@ impl SchedulerState {
         self.snapshot().save(state_dir)
     }
 
-    /// Registers or updates a worker and returns its token.
+    /// Registers a new worker or re-registers an existing non-revoked worker.
+    ///
+    /// Re-registration rotates the token while preserving active leases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerOpError::Revoked`] when `worker_id` has been revoked.
     pub fn register_worker(
         &mut self,
         registration: &WorkerRegistration,
         token: String,
-    ) -> WorkerRecord {
+        now_ms: u64,
+    ) -> Result<WorkerRecord, WorkerOpError> {
+        let hash = token_hash(&token);
+        let existing = self.workers.get(&registration.worker_id).cloned();
+        if let Some(existing) = &existing {
+            if existing.revoked {
+                return Err(WorkerOpError::Revoked);
+            }
+            if let Some(old_hash) = existing.token_hash.as_deref() {
+                self.tokens.remove(old_hash);
+            }
+        }
+        let (active_leases, token_generation, revoked_at_ms) = match existing {
+            Some(existing) => (
+                existing.active_leases,
+                existing.token_generation.saturating_add(1).max(1),
+                None,
+            ),
+            None => (BTreeSet::new(), 1, None),
+        };
         let record = WorkerRecord {
             os: registration.os.clone(),
             arch: registration.arch.clone(),
             labels: registration.labels.clone(),
             platforms: registration.platforms.clone(),
             capacity: registration.capacity.max(1),
-            active_leases: BTreeSet::new(),
+            active_leases,
+            token_hash: Some(hash.clone()),
+            token_generation,
+            revoked: false,
+            registered_at_ms: now_ms,
+            revoked_at_ms,
         };
-        if let Some(existing) = self.workers.get(&registration.worker_id) {
-            for lease in &existing.active_leases {
-                self.leases.remove(lease);
-            }
-        }
-        self.tokens.insert(token, registration.worker_id.clone());
+        self.tokens.insert(hash, registration.worker_id.clone());
         self.workers
             .insert(registration.worker_id.clone(), record.clone());
-        record
+        Ok(record)
+    }
+
+    /// Rotates the bearer token of one non-revoked worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerOpError::NotFound`] for unknown workers and
+    /// [`WorkerOpError::Revoked`] for revoked workers.
+    pub fn rotate_worker_token(
+        &mut self,
+        worker_id: &str,
+        token: String,
+        _now_ms: u64,
+    ) -> Result<WorkerTokenRotation, WorkerOpError> {
+        let existing = self
+            .workers
+            .get(worker_id)
+            .cloned()
+            .ok_or(WorkerOpError::NotFound)?;
+        if existing.revoked {
+            return Err(WorkerOpError::Revoked);
+        }
+        if let Some(old_hash) = existing.token_hash.as_deref() {
+            self.tokens.remove(old_hash);
+        }
+        let hash = token_hash(&token);
+        self.tokens.insert(hash.clone(), worker_id.to_owned());
+        if let Some(record) = self.workers.get_mut(worker_id) {
+            record.token_hash = Some(hash);
+            record.token_generation = existing.token_generation.saturating_add(1).max(1);
+        }
+        Ok(WorkerTokenRotation {
+            worker_id: worker_id.to_owned(),
+            worker_token: token,
+        })
+    }
+
+    /// Revokes one worker and releases its active leases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerOpError::NotFound`] for unknown workers.
+    pub fn revoke_worker(
+        &mut self,
+        worker_id: &str,
+        timing: &Timing,
+        now_ms: u64,
+    ) -> Result<WorkerSummary, WorkerOpError> {
+        let existing = self
+            .workers
+            .get(worker_id)
+            .cloned()
+            .ok_or(WorkerOpError::NotFound)?;
+        if !existing.revoked {
+            if let Some(old_hash) = existing.token_hash.as_deref() {
+                self.tokens.remove(old_hash);
+            }
+            let lease_ids: Vec<String> = existing.active_leases.iter().cloned().collect();
+            for lease_id in lease_ids {
+                let Some((run_id, job_key)) = self.leases.remove(&lease_id) else {
+                    continue;
+                };
+                let Some(run) = self.runs.get_mut(&run_id) else {
+                    continue;
+                };
+                let cancelled_run = run.cancelled;
+                let Some(job) = run.job_mut(&job_key) else {
+                    continue;
+                };
+                job.lease_id = None;
+                job.lease_expires_unix_ms = 0;
+                if cancelled_run {
+                    job.state = JobState::Cancelled;
+                } else if job.attempt >= timing.max_attempts {
+                    job.state = JobState::Failure;
+                    job.message = Some(format!(
+                        "worker revoked after {} attempts",
+                        timing.max_attempts
+                    ));
+                } else {
+                    job.state = JobState::Pending;
+                    job.worker_id = None;
+                }
+                run.recompute_state();
+            }
+        }
+        let record = self
+            .workers
+            .get_mut(worker_id)
+            .ok_or(WorkerOpError::NotFound)?;
+        record.revoked = true;
+        record.revoked_at_ms = record.revoked_at_ms.or(Some(now_ms));
+        record.token_hash = None;
+        record.active_leases.clear();
+        Ok(worker_summary(worker_id, record))
+    }
+
+    /// Returns administrative summaries for all workers sorted by id.
+    pub fn workers_summary(&self) -> Vec<WorkerSummary> {
+        self.workers
+            .iter()
+            .map(|(worker_id, worker)| worker_summary(worker_id, worker))
+            .collect()
     }
 
     /// Looks up the worker id owning a bearer token.
     pub fn worker_for_token(&self, token: &str) -> Option<&str> {
-        self.tokens
-            .iter()
-            .find(|(candidate, _)| tokens_match(token, candidate))
-            .map(|(_, worker_id)| worker_id.as_str())
+        let hash = token_hash(token);
+        self.tokens.get(&hash).map(String::as_str)
     }
 
     /// Expires leases whose deadline passed.
@@ -1127,7 +1374,7 @@ mod tests {
     #[test]
     fn lease_matches_labels_and_requeues_after_expiry() {
         let mut state = SchedulerState::new("inst".to_owned());
-        state.register_worker(&registration("w1", &["linux"]), "tok".to_owned());
+        let _ = state.register_worker(&registration("w1", &["linux"]), "tok".to_owned(), 1000);
         let (run_id, count) = state
             .submit_run(
                 "push".to_owned(),
@@ -1157,8 +1404,8 @@ mod tests {
     #[test]
     fn wrong_worker_cannot_complete_lease() {
         let mut state = SchedulerState::new("inst".to_owned());
-        state.register_worker(&registration("w1", &["linux"]), "t1".to_owned());
-        state.register_worker(&registration("w2", &["linux"]), "t2".to_owned());
+        let _ = state.register_worker(&registration("w1", &["linux"]), "t1".to_owned(), 1000);
+        let _ = state.register_worker(&registration("w2", &["linux"]), "t2".to_owned(), 1000);
         state
             .submit_run(
                 "push".to_owned(),
@@ -1191,7 +1438,7 @@ mod tests {
     #[test]
     fn cancel_flags_active_leases_for_renew_and_heartbeat() {
         let mut state = SchedulerState::new("inst".to_owned());
-        state.register_worker(&registration("w1", &["linux"]), "t1".to_owned());
+        let _ = state.register_worker(&registration("w1", &["linux"]), "t1".to_owned(), 1000);
         let (run_id, _) = state
             .submit_run(
                 "push".to_owned(),
@@ -1248,9 +1495,10 @@ providers:
             content: "on: push\njobs:\n  build:\n    runs-on: aliyun.ecs.cn-hangzhou.ecs.g6.large\n    steps:\n      - run: echo hi\n".to_owned(),
         };
         let mut state = SchedulerState::new("inst".to_owned());
-        state.register_worker(
+        let _ = state.register_worker(
             &registration("w1", &["linux", "aliyun.ecs.cn-hangzhou.ecs.g6.large"]),
             "tok".to_owned(),
+            1000,
         );
         let (run_id, count) = state
             .submit_run_with_config(
@@ -1316,7 +1564,11 @@ providers:
         const REPLACE_MARKER: &str = "synthetic-replace-marker-1a2b3c";
         let dir = tempfile::tempdir().expect("dir");
         let mut state = SchedulerState::new("inst".to_owned());
-        state.register_worker(&registration("w1", &["linux"]), "worker-tok".to_owned());
+        let _ = state.register_worker(
+            &registration("w1", &["linux"]),
+            "worker-tok".to_owned(),
+            1000,
+        );
         let options = RunOptions {
             secrets: BTreeMap::from([("TOKEN".to_owned(), SECRET_MARKER.to_owned())]),
             environment_secrets: BTreeMap::from([(
@@ -1378,7 +1630,11 @@ providers:
         const MARKER: &str = "synthetic-leak-marker-5d6e7f";
         let dir = tempfile::tempdir().expect("dir");
         let mut state = SchedulerState::new("inst".to_owned());
-        state.register_worker(&registration("w1", &["linux"]), "worker-tok".to_owned());
+        let _ = state.register_worker(
+            &registration("w1", &["linux"]),
+            "worker-tok".to_owned(),
+            1000,
+        );
         let options = RunOptions {
             secrets: BTreeMap::from([("TOKEN".to_owned(), MARKER.to_owned())]),
             ..RunOptions::default()
@@ -1438,7 +1694,11 @@ providers:
         const MARKER: &str = "synthetic-snapshot-marker-2f8b1c";
         let dir = tempfile::tempdir().expect("dir");
         let mut state = SchedulerState::new("inst".to_owned());
-        state.register_worker(&registration("w1", &["linux"]), "worker-tok".to_owned());
+        let _ = state.register_worker(
+            &registration("w1", &["linux"]),
+            "worker-tok".to_owned(),
+            1000,
+        );
         let options = RunOptions {
             secrets: BTreeMap::from([("TOKEN".to_owned(), MARKER.to_owned())]),
             ..RunOptions::default()
@@ -1518,9 +1778,10 @@ providers:
     fn dependency_ready_schedules_without_stage_barrier() {
         let mut state = SchedulerState::new("inst".to_owned());
         for (worker_id, token) in [("w1", "t1"), ("w2", "t2"), ("w3", "t3")] {
-            state.register_worker(
+            let _ = state.register_worker(
                 &registration(worker_id, &["ubuntu-latest"]),
                 token.to_owned(),
+                1000,
             );
         }
         let (run_id, count) = state
@@ -1589,8 +1850,16 @@ providers:
             (JobResultKind::Skipped, "skipped", "skipped"),
         ] {
             let mut state = SchedulerState::new("inst".to_owned());
-            state.register_worker(&registration("w1", &["ubuntu-latest"]), "t1".to_owned());
-            state.register_worker(&registration("w2", &["ubuntu-latest"]), "t2".to_owned());
+            let _ = state.register_worker(
+                &registration("w1", &["ubuntu-latest"]),
+                "t1".to_owned(),
+                1000,
+            );
+            let _ = state.register_worker(
+                &registration("w2", &["ubuntu-latest"]),
+                "t2".to_owned(),
+                1000,
+            );
             let (run_id, _) = state
                 .submit_run(
                     "push".to_owned(),
@@ -1649,9 +1918,10 @@ providers:
     fn matrix_dependency_requires_all_combinations_terminal() {
         let mut state = SchedulerState::new("inst".to_owned());
         for (worker_id, token) in [("w1", "t1"), ("w2", "t2"), ("w3", "t3")] {
-            state.register_worker(
+            let _ = state.register_worker(
                 &registration(worker_id, &["ubuntu-latest"]),
                 token.to_owned(),
+                1000,
             );
         }
         let (_, count) = state
@@ -1696,5 +1966,199 @@ providers:
             .try_lease("w3", &timing(), None, 1000)
             .expect("lease c");
         assert_eq!(lease_c.job.job_id, "c");
+    }
+
+    #[test]
+    fn worker_token_hash_survives_snapshot_reload_without_plaintext() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut state = SchedulerState::new("inst".to_owned());
+        state
+            .register_worker(
+                &registration("w1", &["linux"]),
+                "plain-token-1".to_owned(),
+                1000,
+            )
+            .expect("register");
+        assert_eq!(state.worker_for_token("plain-token-1"), Some("w1"));
+        state.save(Some(dir.path())).expect("save");
+        let raw = std::fs::read_to_string(dir.path().join("state.json")).expect("read");
+        assert!(!raw.contains("plain-token-1"));
+        let loaded = SchedulerState::load(Some(dir.path())).expect("load");
+        assert_eq!(loaded.worker_for_token("plain-token-1"), Some("w1"));
+        assert_eq!(loaded.worker_for_token("wrong"), None);
+        let summary = loaded.workers_summary();
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].worker_id, "w1");
+        assert_eq!(summary[0].token_generation, 1);
+        assert!(!summary[0].revoked);
+        assert_eq!(summary[0].registered_at_ms, 1000);
+    }
+
+    #[test]
+    fn rotation_invalidates_old_token_and_preserves_worker_leases() {
+        let mut state = SchedulerState::new("inst".to_owned());
+        state
+            .register_worker(&registration("w1", &["linux"]), "t1".to_owned(), 1000)
+            .expect("register");
+        state
+            .submit_run(
+                "push".to_owned(),
+                "{}".to_owned(),
+                vec![workflow()],
+                RunOptions::default(),
+            )
+            .expect("submit");
+        let lease = state.try_lease("w1", &timing(), None, 1000).expect("lease");
+        let rotation = state
+            .rotate_worker_token("w1", "t2".to_owned(), 2000)
+            .expect("rotate");
+        assert_eq!(rotation.worker_id, "w1");
+        assert_eq!(rotation.worker_token, "t2");
+        assert_eq!(state.worker_for_token("t1"), None);
+        assert_eq!(state.worker_for_token("t2"), Some("w1"));
+        let summary = &state.workers_summary()[0];
+        assert_eq!(summary.token_generation, 2);
+        assert_eq!(summary.active_leases, 1);
+        assert!(
+            state
+                .complete_lease(
+                    "w1",
+                    &lease.lease_id,
+                    &completion(&lease.lease_id, JobResultKind::Success)
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            state.rotate_worker_token("missing", "t3".to_owned(), 3000),
+            Err(WorkerOpError::NotFound)
+        );
+    }
+
+    #[test]
+    fn revoked_worker_cannot_re_register_and_stays_revoked_after_reload() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut state = SchedulerState::new("inst".to_owned());
+        state
+            .register_worker(&registration("w1", &["linux"]), "t1".to_owned(), 1000)
+            .expect("register");
+        let revoked = state.revoke_worker("w1", &timing(), 1500).expect("revoke");
+        assert!(revoked.revoked);
+        assert_eq!(revoked.revoked_at_ms, Some(1500));
+        assert_eq!(state.worker_for_token("t1"), None);
+        assert_eq!(
+            state.register_worker(&registration("w1", &["linux"]), "t2".to_owned(), 2000),
+            Err(WorkerOpError::Revoked)
+        );
+        assert_eq!(
+            state.rotate_worker_token("w1", "t2".to_owned(), 2000),
+            Err(WorkerOpError::Revoked)
+        );
+        state.save(Some(dir.path())).expect("save");
+        let mut loaded = SchedulerState::load(Some(dir.path())).expect("load");
+        assert_eq!(loaded.worker_for_token("t2"), None);
+        let summary = &loaded.workers_summary()[0];
+        assert!(summary.revoked);
+        assert_eq!(summary.revoked_at_ms, Some(1500));
+        assert_eq!(
+            loaded.register_worker(&registration("w1", &["linux"]), "t3".to_owned(), 2500),
+            Err(WorkerOpError::Revoked)
+        );
+    }
+
+    #[test]
+    fn revoke_releases_leases_with_attempt_and_cancel_semantics() {
+        let mut state = SchedulerState::new("inst".to_owned());
+        state
+            .register_worker(&registration("w1", &["linux"]), "t1".to_owned(), 1000)
+            .expect("register");
+        state
+            .submit_run(
+                "push".to_owned(),
+                "{}".to_owned(),
+                vec![workflow()],
+                RunOptions::default(),
+            )
+            .expect("submit");
+        let _ = state.try_lease("w1", &timing(), None, 1000).expect("lease");
+        let summary = state.revoke_worker("w1", &timing(), 1500).expect("revoke");
+        assert_eq!(summary.active_leases, 0);
+        let status = state.run_status("1").expect("status");
+        assert_eq!(status.jobs[0].state, JobState::Pending);
+
+        let mut state = SchedulerState::new("inst".to_owned());
+        state
+            .register_worker(&registration("w1", &["linux"]), "t1".to_owned(), 1000)
+            .expect("register");
+        state
+            .submit_run(
+                "push".to_owned(),
+                "{}".to_owned(),
+                vec![workflow()],
+                RunOptions::default(),
+            )
+            .expect("submit");
+        let _ = state.try_lease("w1", &timing(), None, 1000).expect("lease");
+        assert!(state.expire_leases(2001, &timing()));
+        let _ = state.try_lease("w1", &timing(), None, 2002).expect("lease");
+        let _ = state.revoke_worker("w1", &timing(), 2500).expect("revoke");
+        let status = state.run_status("1").expect("status");
+        assert_eq!(status.jobs[0].state, JobState::Failure);
+        assert_eq!(
+            status.jobs[0].message.as_deref(),
+            Some("worker revoked after 2 attempts")
+        );
+
+        let mut state = SchedulerState::new("inst".to_owned());
+        state
+            .register_worker(&registration("w1", &["linux"]), "t1".to_owned(), 1000)
+            .expect("register");
+        let (run_id, _) = state
+            .submit_run(
+                "push".to_owned(),
+                "{}".to_owned(),
+                vec![workflow()],
+                RunOptions::default(),
+            )
+            .expect("submit");
+        let _ = state.try_lease("w1", &timing(), None, 1000).expect("lease");
+        state.cancel_run(&run_id).expect("cancel");
+        let _ = state.revoke_worker("w1", &timing(), 1500).expect("revoke");
+        let status = state.run_status(&run_id).expect("status");
+        assert_eq!(status.jobs[0].state, JobState::Cancelled);
+        assert_eq!(status.state, RunState::Cancelled);
+    }
+
+    #[test]
+    fn re_registration_rotates_token_and_preserves_active_leases() {
+        let mut state = SchedulerState::new("inst".to_owned());
+        state
+            .register_worker(&registration("w1", &["linux"]), "t1".to_owned(), 1000)
+            .expect("register");
+        state
+            .submit_run(
+                "push".to_owned(),
+                "{}".to_owned(),
+                vec![workflow()],
+                RunOptions::default(),
+            )
+            .expect("submit");
+        let lease = state.try_lease("w1", &timing(), None, 1000).expect("lease");
+        let record = state
+            .register_worker(&registration("w1", &["linux"]), "t2".to_owned(), 2000)
+            .expect("re-register");
+        assert_eq!(record.token_generation, 2);
+        assert!(record.active_leases.contains(&lease.lease_id));
+        assert_eq!(state.worker_for_token("t1"), None);
+        assert_eq!(state.worker_for_token("t2"), Some("w1"));
+        assert!(state.try_lease("w1", &timing(), None, 2000).is_none());
+        assert!(
+            state
+                .complete_lease(
+                    "w1",
+                    &lease.lease_id,
+                    &completion(&lease.lease_id, JobResultKind::Success)
+                )
+                .is_ok()
+        );
     }
 }

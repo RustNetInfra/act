@@ -393,6 +393,7 @@ impl ActionStep {
             .map(|evaluator| evaluator.interpolate(&self.step.display_name()))
             .unwrap_or_default();
         let logger = job_logger.with_step(&self.step.id, &step_display, stage.as_str());
+        rc.set_trace_logger(logger.clone());
         rc.current_step = self.step.id.clone();
         let mut step_result = StepResult {
             outcome: StepStatus::Success,
@@ -407,10 +408,36 @@ impl ActionStep {
         let action_github = self.github_for_action(rc);
         let runtime = rc.config.runtime.clone();
         rc.with_github_env(&action_github, &mut self.env, &runtime);
+        rc.trace_context_env("action", &self.env);
         rc.cancelled = cancellation.is_cancelled();
         let run_step = match is_step_enabled(rc, &self.env, if_expression, stage) {
-            Ok(value) => value,
+            Ok(value) => {
+                logger.engine(
+                    "engine_step_condition",
+                    "Evaluated action stage condition",
+                    BTreeMap::from([
+                        ("stepId".to_owned(), serde_json::json!(self.step.id)),
+                        ("stage".to_owned(), serde_json::json!(stage.as_str())),
+                        ("actionStage".to_owned(), serde_json::json!(stage.as_str())),
+                        ("expression".to_owned(), serde_json::json!(if_expression)),
+                        ("enabled".to_owned(), serde_json::json!(value)),
+                    ]),
+                );
+                value
+            }
             Err(error) => {
+                logger.engine(
+                    "engine_step_condition",
+                    "Evaluated action stage condition",
+                    BTreeMap::from([
+                        ("stepId".to_owned(), serde_json::json!(self.step.id)),
+                        ("stage".to_owned(), serde_json::json!(stage.as_str())),
+                        ("actionStage".to_owned(), serde_json::json!(stage.as_str())),
+                        ("expression".to_owned(), serde_json::json!(if_expression)),
+                        ("enabled".to_owned(), serde_json::json!(false)),
+                        ("error".to_owned(), serde_json::json!(error.to_string())),
+                    ]),
+                );
                 step_result.outcome = StepStatus::Failure;
                 step_result.conclusion = StepStatus::Failure;
                 write_step_result(rc, stage == StepStage::Main, &self.step.id, &step_result);
@@ -420,6 +447,42 @@ impl ActionStep {
         if !run_step {
             step_result.outcome = StepStatus::Skipped;
             step_result.conclusion = StepStatus::Skipped;
+            logger.engine(
+                "engine_step_skipped",
+                "Skipped action stage",
+                BTreeMap::from([
+                    ("stepId".to_owned(), serde_json::json!(self.step.id)),
+                    ("stage".to_owned(), serde_json::json!(stage.as_str())),
+                    ("actionStage".to_owned(), serde_json::json!(stage.as_str())),
+                    ("reason".to_owned(), serde_json::json!("condition")),
+                ]),
+            );
+            logger.engine(
+                "engine_action_stage",
+                "Completed action stage",
+                BTreeMap::from([
+                    ("stepId".to_owned(), serde_json::json!(self.step.id)),
+                    ("action".to_owned(), serde_json::json!(self.step.uses)),
+                    ("actionStage".to_owned(), serde_json::json!(stage.as_str())),
+                    ("condition".to_owned(), serde_json::json!(if_expression)),
+                    ("enabled".to_owned(), serde_json::json!(false)),
+                    ("result".to_owned(), serde_json::json!("skipped")),
+                ]),
+            );
+            logger.engine(
+                "engine_step_complete",
+                "Completed action stage",
+                BTreeMap::from([
+                    ("stepId".to_owned(), serde_json::json!(self.step.id)),
+                    ("stage".to_owned(), serde_json::json!(stage.as_str())),
+                    ("stepType".to_owned(), serde_json::json!("uses")),
+                    ("actionStage".to_owned(), serde_json::json!(stage.as_str())),
+                    ("result".to_owned(), serde_json::json!("skipped")),
+                    ("outcome".to_owned(), serde_json::json!("skipped")),
+                    ("skipped".to_owned(), serde_json::json!(true)),
+                    ("continueOnError".to_owned(), serde_json::json!(false)),
+                ]),
+            );
             if stage == StepStage::Main {
                 write_step_result(rc, true, &self.step.id, &step_result);
                 let extra = BTreeMap::from([(
@@ -460,6 +523,16 @@ impl ActionStep {
             format!("Starting step '{step_string}'"),
             start_extra,
         );
+        logger.engine(
+            "engine_step_start",
+            "Starting action stage",
+            BTreeMap::from([
+                ("stepId".to_owned(), serde_json::json!(self.step.id)),
+                ("stage".to_owned(), serde_json::json!(stage.as_str())),
+                ("stepType".to_owned(), serde_json::json!("uses")),
+                ("actionStage".to_owned(), serde_json::json!(stage.as_str())),
+            ]),
+        );
         let start_time = Instant::now();
         let exec_result = self
             .execute_body(
@@ -473,6 +546,32 @@ impl ActionStep {
             .await;
         let execution_time = start_time.elapsed();
         let mut final_error: Option<RunnerError> = None;
+        let mut continue_on_error = false;
+        let outcome_label = if exec_result.is_ok() {
+            "success"
+        } else {
+            "failure"
+        };
+        let action_type = self
+            .action
+            .as_ref()
+            .map(|action| match action.runs.using {
+                using if using.is_node() => "node",
+                ActionRunsUsing::Docker => "docker",
+                ActionRunsUsing::Composite => "composite",
+                _ => "unknown",
+            })
+            .unwrap_or("unknown");
+        logger.engine(
+            "engine_action_execute",
+            "Executed action stage",
+            BTreeMap::from([
+                ("stepId".to_owned(), serde_json::json!(self.step.id)),
+                ("actionType".to_owned(), serde_json::json!(action_type)),
+                ("actionStage".to_owned(), serde_json::json!(stage.as_str())),
+                ("outcome".to_owned(), serde_json::json!(outcome_label)),
+            ]),
+        );
         match exec_result {
             Ok(()) => {
                 let extra = BTreeMap::from([
@@ -509,6 +608,7 @@ impl ActionStep {
                         return Err(parse_error);
                     }
                     Ok(true) => {
+                        continue_on_error = true;
                         logger.info("Failed but continue next step");
                         step_result.conclusion = StepStatus::Success;
                         logger.emit_with_extra(
@@ -552,6 +652,44 @@ impl ActionStep {
                 );
             }
         }
+        logger.engine(
+            "engine_action_stage",
+            "Completed action stage",
+            BTreeMap::from([
+                ("stepId".to_owned(), serde_json::json!(self.step.id)),
+                ("action".to_owned(), serde_json::json!(self.step.uses)),
+                ("actionStage".to_owned(), serde_json::json!(stage.as_str())),
+                ("condition".to_owned(), serde_json::json!(if_expression)),
+                ("enabled".to_owned(), serde_json::json!(true)),
+                (
+                    "result".to_owned(),
+                    serde_json::json!(step_result.conclusion.as_str()),
+                ),
+            ]),
+        );
+        logger.engine(
+            "engine_step_complete",
+            "Completed action stage",
+            BTreeMap::from([
+                ("stepId".to_owned(), serde_json::json!(self.step.id)),
+                ("stage".to_owned(), serde_json::json!(stage.as_str())),
+                ("stepType".to_owned(), serde_json::json!("uses")),
+                ("actionStage".to_owned(), serde_json::json!(stage.as_str())),
+                (
+                    "result".to_owned(),
+                    serde_json::json!(step_result.conclusion.as_str()),
+                ),
+                (
+                    "outcome".to_owned(),
+                    serde_json::json!(step_result.outcome.as_str()),
+                ),
+                ("skipped".to_owned(), serde_json::json!(false)),
+                (
+                    "continueOnError".to_owned(),
+                    serde_json::json!(continue_on_error),
+                ),
+            ]),
+        );
         logger.emit_with_extra(
             LogLevel::Debug,
             format!("Step '{step_string}' finished"),

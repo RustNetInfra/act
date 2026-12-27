@@ -26,11 +26,22 @@ use crate::hash_files::FsHashFilesSource;
 pub struct ExpressionEvaluator {
     env: EvalEnvironment,
     config: ExprConfig,
+    trace: Option<crate::log::RunLogger>,
 }
 
 impl ExpressionEvaluator {
     fn new(env: EvalEnvironment, config: ExprConfig) -> Self {
-        Self { env, config }
+        Self {
+            env,
+            config,
+            trace: None,
+        }
+    }
+
+    /// Attaches a logger for structured `engine_expression_*` trace events.
+    pub(crate) fn with_trace(mut self, logger: Option<crate::log::RunLogger>) -> Self {
+        self.trace = logger;
+        self
     }
 
     /// Evaluates one expression string with the given default status check.
@@ -47,9 +58,46 @@ impl ExpressionEvaluator {
         input: &str,
         default_status_check: DefaultStatusCheck,
     ) -> Result<Value, RunnerError> {
-        Evaluator::new(&self.env, &self.config)
+        let result = Evaluator::new(&self.env, &self.config)
             .evaluate(input, default_status_check)
-            .map_err(RunnerError::from)
+            .map_err(RunnerError::from);
+        self.trace_evaluated(input, default_status_check, &result);
+        result
+    }
+
+    fn trace_evaluated(
+        &self,
+        input: &str,
+        default_status_check: DefaultStatusCheck,
+        result: &Result<Value, RunnerError>,
+    ) {
+        let Some(logger) = &self.trace else {
+            return;
+        };
+        let mut fields = BTreeMap::from([
+            ("expression".to_owned(), serde_json::json!(input)),
+            (
+                "statusCheck".to_owned(),
+                serde_json::json!(status_check_label(default_status_check)),
+            ),
+            ("ok".to_owned(), serde_json::json!(result.is_ok())),
+        ]);
+        match result {
+            Ok(value) => {
+                fields.insert(
+                    "resultType".to_owned(),
+                    serde_json::json!(value_type_name(value)),
+                );
+            }
+            Err(error) => {
+                fields.insert("error".to_owned(), serde_json::json!(error.to_string()));
+            }
+        }
+        logger.engine(
+            "engine_expression_evaluated",
+            "Evaluated expression",
+            fields,
+        );
     }
 
     /// Evaluates YAML node expressions in place.
@@ -82,17 +130,37 @@ impl ExpressionEvaluator {
         if !input.contains("${{") || !input.contains("}}") {
             return input.to_owned();
         }
-        let expression = match rewrite_sub_expression(input, true) {
-            Ok(expression) => expression,
-            Err(_) => return String::new(),
-        };
-        let evaluated = match self.evaluate(&expression, DefaultStatusCheck::None) {
-            Ok(value) => value,
-            Err(_) => return String::new(),
-        };
+        let result = self.interpolate_result(input);
+        if let Some(logger) = &self.trace {
+            let mut fields = BTreeMap::from([
+                ("input".to_owned(), serde_json::json!(input)),
+                ("ok".to_owned(), serde_json::json!(result.is_ok())),
+            ]);
+            match &result {
+                Ok(text) => {
+                    fields.insert("resultLength".to_owned(), serde_json::json!(text.len()));
+                }
+                Err(error) => {
+                    fields.insert("error".to_owned(), serde_json::json!(error));
+                }
+            }
+            logger.engine(
+                "engine_expression_interpolated",
+                "Interpolated expression",
+                fields,
+            );
+        }
+        result.unwrap_or_default()
+    }
+
+    fn interpolate_result(&self, input: &str) -> Result<String, String> {
+        let expression = rewrite_sub_expression(input, true).map_err(|error| error.to_string())?;
+        let evaluated = self
+            .evaluate(&expression, DefaultStatusCheck::None)
+            .map_err(|error| error.to_string())?;
         match evaluated {
-            Value::String(text) => text,
-            _ => String::new(),
+            Value::String(text) => Ok(text),
+            _ => Ok(String::new()),
         }
     }
 
@@ -227,9 +295,49 @@ pub fn eval_bool(
     expr: &str,
     default_status_check: DefaultStatusCheck,
 ) -> Result<bool, RunnerError> {
-    let next_expr = rewrite_sub_expression(expr, false)?;
-    let evaluated = evaluator.evaluate(&next_expr, default_status_check)?;
-    Ok(act_expr::is_truthy(&evaluated))
+    let result = (|| {
+        let next_expr = rewrite_sub_expression(expr, false)?;
+        let evaluated = evaluator.evaluate(&next_expr, default_status_check)?;
+        Ok::<bool, RunnerError>(act_expr::is_truthy(&evaluated))
+    })();
+    if let Some(logger) = &evaluator.trace {
+        let mut fields = BTreeMap::from([
+            ("expression".to_owned(), serde_json::json!(expr)),
+            (
+                "statusCheck".to_owned(),
+                serde_json::json!(status_check_label(default_status_check)),
+            ),
+            ("ok".to_owned(), serde_json::json!(result.is_ok())),
+        ]);
+        match &result {
+            Ok(value) => {
+                fields.insert("result".to_owned(), serde_json::json!(value));
+            }
+            Err(error) => {
+                fields.insert("error".to_owned(), serde_json::json!(error.to_string()));
+            }
+        }
+        logger.engine("engine_condition_evaluated", "Evaluated condition", fields);
+    }
+    result
+}
+
+fn status_check_label(check: DefaultStatusCheck) -> &'static str {
+    match check.as_str() {
+        "" => "default",
+        other => other,
+    }
+}
+
+fn value_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Int(_) | Value::Float(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) | Value::Struct { .. } | Value::Pointer { .. } => "object",
+    }
 }
 
 /// Escapes `{` and `}` for an embedded `format()` format string.
@@ -719,6 +827,7 @@ impl RunContext {
             inputs,
         };
         ExpressionEvaluator::new(eval_env, self.eval_config("job"))
+            .with_trace(self.trace_logger.clone())
     }
 
     /// Creates an evaluator for step-level expressions with `rc_inputs = false`.
@@ -764,6 +873,7 @@ impl RunContext {
             inputs,
         };
         ExpressionEvaluator::new(eval_env, self.eval_config("step"))
+            .with_trace(self.trace_logger.clone())
     }
 
     fn eval_config(&self, context: &str) -> ExprConfig {

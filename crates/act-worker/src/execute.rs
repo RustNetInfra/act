@@ -15,14 +15,15 @@ use act_workflow::planner::{Plan, Run, Stage};
 use tokio_util::sync::CancellationToken;
 
 use crate::WorkerOptions;
-use crate::client::{SchedulerClient, WorkerClientError};
+use crate::auth::{SessionClient, WorkerSessionError};
+use crate::client::WorkerClientError;
 use crate::sink::{LogFlusher, RemoteSink, SharedWriter, StdioFlusher};
 use crate::workspace::{attempt_root, materialize};
 
 /// Log transport used for one lease attempt.
 pub(crate) enum LogOutput {
     /// HTTP log upload to the scheduler.
-    Http { worker_token: String },
+    Http { session: SessionClient },
     /// Newline-delimited protocol frames over stdio.
     Stdio { writer: SharedWriter },
 }
@@ -33,7 +34,7 @@ pub(crate) enum LogOutput {
 /// log flushing finish before the scheduler marks the job terminal.
 pub(crate) async fn run_lease(
     options: &WorkerOptions,
-    worker_token: &str,
+    session: &SessionClient,
     runtime: Option<Arc<dyn ContainerRuntime>>,
     lease: &JobLease,
     cancellation: CancellationToken,
@@ -44,7 +45,7 @@ pub(crate) async fn run_lease(
         lease,
         cancellation,
         LogOutput::Http {
-            worker_token: worker_token.to_owned(),
+            session: session.clone(),
         },
     )
     .await
@@ -139,22 +140,8 @@ async fn execute_inner(
 
     let (sink, receiver) = RemoteSink::new(masks, secrets);
     let flusher = match output {
-        LogOutput::Http { worker_token } => {
-            let client = SchedulerClient::with_tls(
-                &options.server_url,
-                &crate::client::ClientTls {
-                    ca_cert_path: options.ca_cert_path.clone(),
-                    tls_fingerprint: options.tls_fingerprint.clone(),
-                    insecure_tls: options.insecure_tls,
-                },
-            )
-            .map_err(|error| format!("build HTTP client: {error}"))?;
-            LeaseFlusher::Http(LogFlusher::spawn(
-                receiver,
-                client,
-                worker_token,
-                lease.lease_id.clone(),
-            ))
+        LogOutput::Http { session } => {
+            LeaseFlusher::Http(LogFlusher::spawn(receiver, session, lease.lease_id.clone()))
         }
         LogOutput::Stdio { writer } => LeaseFlusher::Stdio(StdioFlusher::spawn(receiver, writer)),
     };
@@ -313,21 +300,23 @@ fn build_config(
 
 /// Sends the completion report with limited retries on transport failures.
 pub(crate) async fn report_completion(
-    client: &SchedulerClient,
-    worker_token: &str,
+    session: &SessionClient,
     lease_id: &str,
     completion: &JobCompletion,
-) -> Result<(), WorkerClientError> {
+) -> Result<(), WorkerSessionError> {
     let mut last_error = None;
     for attempt in 0..3 {
-        match client.complete(worker_token, lease_id, completion).await {
+        match session.complete(lease_id, completion).await {
             Ok(()) => return Ok(()),
-            Err(error @ WorkerClientError::Rejected { .. }) => return Err(error),
+            Err(error @ WorkerSessionError::Revoked(_)) => return Err(error),
+            Err(error @ WorkerSessionError::Client(WorkerClientError::Rejected { .. })) => {
+                return Err(error);
+            }
             Err(error) => {
                 last_error = Some(error);
                 tokio::time::sleep(std::time::Duration::from_millis(150 * (attempt + 1))).await;
             }
         }
     }
-    Err(last_error.unwrap_or(WorkerClientError::Timeout))
+    Err(last_error.unwrap_or(WorkerSessionError::Client(WorkerClientError::Timeout)))
 }

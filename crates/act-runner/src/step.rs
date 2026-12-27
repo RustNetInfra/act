@@ -171,6 +171,8 @@ pub fn setup_env(
             env.insert(key, input_evaluator.interpolate(&value));
         }
     }
+    let snapshot = env.clone();
+    rc.trace_context_env("step", &snapshot);
     Ok(())
 }
 
@@ -502,6 +504,7 @@ pub async fn run_step(
         .map(|evaluator| evaluator.interpolate(&step.display_name()))
         .unwrap_or_default();
     let logger = job_logger.with_step(&step.id, &step_display, stage.as_str());
+    rc.set_trace_logger(logger.clone());
     let if_expression = step_if_value(&step.if_condition);
     rc.current_step = step.id.clone();
 
@@ -515,11 +518,49 @@ pub async fn run_step(
 
     let mut env = BTreeMap::new();
     setup_env(rc, step, &mut env)?;
+    logger.engine(
+        "engine_step_env",
+        "Prepared step environment",
+        BTreeMap::from([
+            ("stepId".to_owned(), json!(step.id)),
+            ("stage".to_owned(), json!(stage.as_str())),
+            ("shell".to_owned(), json!(step.shell)),
+            ("workingDirectory".to_owned(), json!(step.working_directory)),
+            (
+                "envKeys".to_owned(),
+                json!(env.keys().cloned().collect::<Vec<_>>()),
+            ),
+            ("pathEntryCount".to_owned(), json!(rc.extra_path.len())),
+        ]),
+    );
     rc.cancelled = cancellation.is_cancelled();
 
     let run_step = match is_step_enabled(rc, &env, &if_expression, stage) {
-        Ok(value) => value,
+        Ok(value) => {
+            logger.engine(
+                "engine_step_condition",
+                "Evaluated step condition",
+                BTreeMap::from([
+                    ("stepId".to_owned(), json!(step.id)),
+                    ("stage".to_owned(), json!(stage.as_str())),
+                    ("expression".to_owned(), json!(if_expression)),
+                    ("enabled".to_owned(), json!(value)),
+                ]),
+            );
+            value
+        }
         Err(error) => {
+            logger.engine(
+                "engine_step_condition",
+                "Evaluated step condition",
+                BTreeMap::from([
+                    ("stepId".to_owned(), json!(step.id)),
+                    ("stage".to_owned(), json!(stage.as_str())),
+                    ("expression".to_owned(), json!(if_expression)),
+                    ("enabled".to_owned(), json!(false)),
+                    ("error".to_owned(), json!(error.to_string())),
+                ]),
+            );
             step_result.conclusion = StepStatus::Failure;
             step_result.outcome = StepStatus::Failure;
             write_step_result(rc, true, &step.id, &step_result);
@@ -530,6 +571,27 @@ pub async fn run_step(
         step_result.conclusion = StepStatus::Skipped;
         step_result.outcome = StepStatus::Skipped;
         write_step_result(rc, true, &step.id, &step_result);
+        logger.engine(
+            "engine_step_skipped",
+            "Skipped step",
+            BTreeMap::from([
+                ("stepId".to_owned(), json!(step.id)),
+                ("stage".to_owned(), json!(stage.as_str())),
+                ("reason".to_owned(), json!("condition")),
+            ]),
+        );
+        logger.engine(
+            "engine_step_complete",
+            "Completed step",
+            BTreeMap::from([
+                ("stepId".to_owned(), json!(step.id)),
+                ("stage".to_owned(), json!(stage.as_str())),
+                ("result".to_owned(), json!("skipped")),
+                ("outcome".to_owned(), json!("skipped")),
+                ("skipped".to_owned(), json!(true)),
+                ("continueOnError".to_owned(), json!(false)),
+            ]),
+        );
         let extra =
             BTreeMap::from([("stepResult".to_owned(), json!(step_result.outcome.as_str()))]);
         logger.emit_with_extra(
@@ -567,6 +629,18 @@ pub async fn run_step(
         format!("Starting step '{step_string}'"),
         start_extra,
     );
+    logger.engine(
+        "engine_step_start",
+        "Starting step",
+        BTreeMap::from([
+            ("stepId".to_owned(), json!(step.id)),
+            ("stage".to_owned(), json!(stage.as_str())),
+            (
+                "stepType".to_owned(),
+                json!(if step.run.is_empty() { "uses" } else { "run" }),
+            ),
+        ]),
+    );
     let start_time = Instant::now();
 
     let exec_result = execute_step_body(
@@ -583,6 +657,7 @@ pub async fn run_step(
     let execution_time = start_time.elapsed();
 
     let mut final_error: Option<RunnerError> = None;
+    let mut continue_on_error = false;
     match exec_result {
         Ok(()) => {
             let extra = BTreeMap::from([
@@ -611,6 +686,7 @@ pub async fn run_step(
                     return Err(parse_error);
                 }
                 Ok(true) => {
+                    continue_on_error = true;
                     logger.info("Failed but continue next step");
                     step_result.conclusion = StepStatus::Success;
                     logger.emit_with_extra(
@@ -651,6 +727,18 @@ pub async fn run_step(
             );
         }
     }
+    logger.engine(
+        "engine_step_complete",
+        "Completed step",
+        BTreeMap::from([
+            ("stepId".to_owned(), json!(step.id)),
+            ("stage".to_owned(), json!(stage.as_str())),
+            ("result".to_owned(), json!(step_result.conclusion.as_str())),
+            ("outcome".to_owned(), json!(step_result.outcome.as_str())),
+            ("skipped".to_owned(), json!(false)),
+            ("continueOnError".to_owned(), json!(continue_on_error)),
+        ]),
+    );
     logger.emit_with_extra(
         LogLevel::Debug,
         format!("Step '{step_string}' finished"),

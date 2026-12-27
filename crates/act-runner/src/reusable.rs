@@ -89,46 +89,83 @@ pub(crate) async fn execute_reusable_workflow(
             ),
         ]),
     );
-    let (source_key, workflow) = match job_type {
-        act_workflow::workflow::JobType::ReusableWorkflowLocal => {
-            let relative = uses.strip_prefix("./").unwrap_or(&uses);
-            let path = act_actions::join_under(&config.workdir, relative).map_err(|error| {
-                RunnerError::Message {
+    let resolution: Result<(String, Workflow), RunnerError> = (|| {
+        Ok::<_, RunnerError>(match job_type {
+            act_workflow::workflow::JobType::ReusableWorkflowLocal => {
+                let relative = uses.strip_prefix("./").unwrap_or(&uses);
+                let path = act_actions::join_under(&config.workdir, relative).map_err(|error| {
+                    RunnerError::Message {
+                        message: error.to_string(),
+                    }
+                })?;
+                let source_key = format!("local:{}", path.display());
+                check_reusable_chain(&rc.reusable_sources, &source_key, &uses)?;
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let contents = fs::read_to_string(&path).map_err(|error| RunnerError::Message {
                     message: error.to_string(),
-                }
-            })?;
-            let source_key = format!("local:{}", path.display());
-            check_reusable_chain(&rc.reusable_sources, &source_key, &uses)?;
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let contents = fs::read_to_string(&path).map_err(|error| RunnerError::Message {
-                message: error.to_string(),
-            })?;
-            let workflow = parse_loaded_workflow(&name, &contents)?;
-            (source_key, workflow)
-        }
-        act_workflow::workflow::JobType::ReusableWorkflowRemote => {
-            let remote = parse_remote_reusable_workflow(&uses).ok_or_else(|| {
+                })?;
+                let workflow = parse_loaded_workflow(&name, &contents)?;
+                (source_key, workflow)
+            }
+            act_workflow::workflow::JobType::ReusableWorkflowRemote => {
+                let remote = parse_remote_reusable_workflow(&uses).ok_or_else(|| {
                 RunnerError::Message {
                     message: format!(
                         "expected format {{owner}}/{{repo}}/{{.github|.gitea|.forgejo}}/workflows/{{filename}}@{{ref}} (or an explicit https://host URL). Actual '{uses}' Input string was not in a correct format"
                     ),
                 }
             })?;
-            let source_key = format!(
-                "remote:{}/{}@{}:{}",
-                remote.org, remote.repo, remote.ref_, remote.filename
+                let source_key = format!(
+                    "remote:{}/{}@{}:{}",
+                    remote.org, remote.repo, remote.ref_, remote.filename
+                );
+                check_reusable_chain(&rc.reusable_sources, &source_key, &uses)?;
+                let workflow = load_remote_reusable_workflow(&rc, &remote, &logger)?;
+                (source_key, workflow)
+            }
+            act_workflow::workflow::JobType::Default | act_workflow::workflow::JobType::Invalid => {
+                return Err(RunnerError::Message {
+                    message: format!("job '{}' is not a reusable workflow", uses),
+                });
+            }
+        })
+    })();
+    let (source_key, workflow) = match resolution {
+        Ok(resolved) => {
+            logger.engine(
+                "engine_reusable_resolve",
+                "Resolved reusable workflow",
+                BTreeMap::from([
+                    ("uses".to_owned(), serde_json::json!(uses)),
+                    ("workflow".to_owned(), serde_json::json!(resolved.0)),
+                    (
+                        "depth".to_owned(),
+                        serde_json::json!(rc.reusable_sources.len()),
+                    ),
+                    ("ok".to_owned(), serde_json::json!(true)),
+                ]),
             );
-            check_reusable_chain(&rc.reusable_sources, &source_key, &uses)?;
-            let workflow = load_remote_reusable_workflow(&rc, &remote, &logger)?;
-            (source_key, workflow)
+            resolved
         }
-        act_workflow::workflow::JobType::Default | act_workflow::workflow::JobType::Invalid => {
-            return Err(RunnerError::Message {
-                message: format!("job '{}' is not a reusable workflow", uses),
-            });
+        Err(error) => {
+            logger.engine(
+                "engine_reusable_resolve",
+                "Failed to resolve reusable workflow",
+                BTreeMap::from([
+                    ("uses".to_owned(), serde_json::json!(uses)),
+                    ("workflow".to_owned(), serde_json::Value::Null),
+                    (
+                        "depth".to_owned(),
+                        serde_json::json!(rc.reusable_sources.len()),
+                    ),
+                    ("ok".to_owned(), serde_json::json!(false)),
+                    ("error".to_owned(), serde_json::json!(error.to_string())),
+                ]),
+            );
+            return Err(error);
         }
     };
 
@@ -148,7 +185,7 @@ pub(crate) async fn execute_reusable_workflow(
 
     let mut caller_snapshot = rc.clone_for_caller();
     let mut chain = rc.reusable_sources.clone();
-    chain.push(source_key);
+    chain.push(source_key.clone());
     caller_snapshot.reusable_sources.clone_from(&chain);
 
     let effective_config = rc.config.clone();
@@ -161,14 +198,40 @@ pub(crate) async fn execute_reusable_workflow(
     // Erase the nested future type: reusable workflows can call reusable
     // workflows, and Rust's async-fn opaque type cycle checker requires a
     // boxed trait object at the recursive boundary.
-    run_nested_plan(
+    let nested_result = run_nested_plan(
         &inner,
         &mut callee_plan,
         logger.root(),
         cancellation.child_token(),
         Some(Box::new(caller_snapshot.clone_for_caller())),
     )
-    .await?;
+    .await;
+    if let Err(error) = nested_result {
+        logger.engine(
+            "engine_reusable_execute",
+            "Executed reusable workflow",
+            BTreeMap::from([
+                ("workflow".to_owned(), serde_json::json!(source_key)),
+                (
+                    "depth".to_owned(),
+                    serde_json::json!(rc.reusable_sources.len()),
+                ),
+                (
+                    "jobCount".to_owned(),
+                    serde_json::json!(
+                        callee_plan
+                            .stages
+                            .iter()
+                            .map(|stage| stage.runs.len())
+                            .sum::<usize>()
+                    ),
+                ),
+                ("result".to_owned(), serde_json::json!("failure")),
+                ("error".to_owned(), serde_json::json!(error.to_string())),
+            ]),
+        );
+        return Err(error);
+    }
 
     let mut any_ran = false;
     let mut caller_result: Option<String> = None;
@@ -189,6 +252,19 @@ pub(crate) async fn execute_reusable_workflow(
         }
     }
     if !any_ran {
+        logger.engine(
+            "engine_reusable_execute",
+            "Executed reusable workflow",
+            BTreeMap::from([
+                ("workflow".to_owned(), serde_json::json!(source_key)),
+                (
+                    "depth".to_owned(),
+                    serde_json::json!(rc.reusable_sources.len()),
+                ),
+                ("jobCount".to_owned(), serde_json::json!(0)),
+                ("result".to_owned(), serde_json::json!("success")),
+            ]),
+        );
         return Ok(JobExecution {
             result: None,
             raw_result: None,
@@ -208,6 +284,7 @@ pub(crate) async fn execute_reusable_workflow(
             caller: Some(Box::new(caller_snapshot)),
             reusable_sources: chain,
             local_repository_cache_dirs: rc.local_repository_cache_dirs.clone(),
+            trace_logger: rc.trace_logger.clone(),
             ..RunContext::default()
         };
         eval_rc.init_expression_evaluator();
@@ -231,6 +308,31 @@ pub(crate) async fn execute_reusable_workflow(
         guard.clear();
         guard.extend(caller_outputs);
     }
+    logger.engine(
+        "engine_reusable_execute",
+        "Executed reusable workflow",
+        BTreeMap::from([
+            ("workflow".to_owned(), serde_json::json!(source_key)),
+            (
+                "depth".to_owned(),
+                serde_json::json!(rc.reusable_sources.len()),
+            ),
+            (
+                "jobCount".to_owned(),
+                serde_json::json!(
+                    callee_plan
+                        .stages
+                        .iter()
+                        .map(|stage| stage.runs.len())
+                        .sum::<usize>()
+                ),
+            ),
+            (
+                "result".to_owned(),
+                serde_json::json!(caller_result.as_deref().unwrap_or("success")),
+            ),
+        ]),
+    );
     Ok(JobExecution {
         result: caller_result.clone(),
         raw_result: caller_result,

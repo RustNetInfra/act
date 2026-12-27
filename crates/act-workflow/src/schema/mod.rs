@@ -431,6 +431,8 @@ impl<'a> Validator<'a> {
             ));
         }
 
+        validate_binary(node)?;
+
         if let Some(string) = &def.string {
             return self.check_string(id, string, context);
         }
@@ -788,7 +790,10 @@ impl<'a> Validator<'a> {
             return Ok(ResolvedScalar::Str);
         };
         let explicit = node.tag.as_deref();
-        if explicit == Some("!!str") || (explicit.is_none() && *style != ScalarStyle::Plain) {
+        if explicit == Some("!!str")
+            || explicit == Some("!!binary")
+            || (explicit.is_none() && *style != ScalarStyle::Plain)
+        {
             return Ok(ResolvedScalar::Str);
         }
         let Some(tag) = explicit else {
@@ -849,6 +854,18 @@ impl<'a> Validator<'a> {
             target
         )
     }
+}
+
+fn validate_binary(node: &Node) -> Result<(), String> {
+    if node.tag.as_deref() != Some("!!binary") {
+        return Ok(());
+    }
+    let NodeKind::Scalar { value, .. } = &node.kind else {
+        return Ok(());
+    };
+    crate::yaml::decode_binary(value)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, Copy)]

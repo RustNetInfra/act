@@ -61,6 +61,14 @@ impl PermissionSet {
     pub fn allows_any(&self) -> bool {
         self.all != Access::None || self.scopes.values().any(|level| *level != Access::None)
     }
+    /// Returns true only when no narrower capability remains (write-all).
+    ///
+    /// An opaque token cannot be downscoped per scope, so only an
+    /// unrestricted effective policy may expose it.
+    #[must_use]
+    pub fn is_unrestricted(&self) -> bool {
+        self.all == Access::Write && self.scopes.values().all(|level| *level == Access::Write)
+    }
     /// Restricts this set to capabilities present in `ceiling`.
     #[must_use]
     pub fn intersect(&self, ceiling: &Self) -> Self {
@@ -116,6 +124,54 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn unrestricted_only_for_write_all() {
+        let write_all =
+            PermissionSet::from_declaration(&Permissions::Shorthand("write-all".to_owned()));
+        assert!(write_all.is_unrestricted());
+        for declaration in [
+            Permissions::Shorthand("read-all".to_owned()),
+            scopes(&[("contents", "read")]),
+            Permissions::Scopes(BTreeMap::new()),
+        ] {
+            let set = PermissionSet::from_declaration(&declaration);
+            assert!(!set.is_unrestricted());
+        }
+        let mixed = PermissionSet {
+            all: Access::Write,
+            scopes: BTreeMap::from([("contents".to_owned(), Access::Read)]),
+        };
+        assert!(!mixed.is_unrestricted());
+        let none = PermissionSet {
+            all: Access::None,
+            scopes: BTreeMap::from([("contents".to_owned(), Access::Write)]),
+        };
+        assert!(!none.is_unrestricted());
+    }
+
+    #[test]
+    fn ceiling_makes_unrestricted_policy_restricted() {
+        let ceiling = PermissionSet {
+            all: Access::None,
+            scopes: BTreeMap::from([("contents".to_owned(), Access::Read)]),
+        };
+        let restricted = effective_permissions(None, None, Some(&ceiling)).expect("ceiling");
+        assert!(!restricted.is_unrestricted());
+        let unrestricted = PermissionSet {
+            all: Access::Write,
+            scopes: BTreeMap::new(),
+        };
+        let allowed = effective_permissions(None, None, Some(&unrestricted)).expect("ceiling");
+        assert!(allowed.is_unrestricted());
+        let direct = effective_permissions(
+            None,
+            Some(&Permissions::Shorthand("read-all".to_owned())),
+            None,
+        )
+        .expect("explicit");
+        assert!(!direct.is_unrestricted());
     }
 
     #[test]

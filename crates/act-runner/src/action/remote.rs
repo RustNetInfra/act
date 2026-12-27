@@ -15,11 +15,22 @@ pub(crate) struct LoggedCache<'a> {
     local: Option<LocalRepositoryCache>,
     logger: &'a RunLogger,
     cache_root: String,
+    last_source: std::sync::Mutex<Option<String>>,
 }
 
 impl LoggedCache<'_> {
     fn git_path(&self, cache_dir: &str) -> PathBuf {
         Path::new(&self.cache_root).join(format!("{}.git", safe_filename(cache_dir)))
+    }
+
+    fn set_source(&self, source: &str) {
+        if let Ok(mut guard) = self.last_source.lock() {
+            *guard = Some(source.to_owned());
+        }
+    }
+
+    fn source(&self) -> Option<String> {
+        self.last_source.lock().ok().and_then(|guard| guard.clone())
     }
 }
 
@@ -76,6 +87,7 @@ pub(crate) fn logged_action_cache<'a>(rc: &RunContext, logger: &'a RunLogger) ->
         local,
         logger,
         cache_root,
+        last_source: std::sync::Mutex::new(None),
     }
 }
 
@@ -91,6 +103,7 @@ impl ActionCache for LoggedCache<'_> {
             self.logger
                 .debug(format!("LocalRepositoryCache fetch {url} with ref {ref_}"));
             if let Some(destination) = local.match_local(cache_dir, url, ref_) {
+                self.set_source("local-repository");
                 self.logger.info(format!(
                     "LocalRepositoryCache matched {url} with ref {ref_} to {destination}"
                 ));
@@ -113,6 +126,7 @@ impl ActionCache for LoggedCache<'_> {
         ));
         match self.base.fetch(cache_dir, url, ref_, token) {
             Ok(sha) => {
+                self.set_source("cache");
                 self.logger.info(format!(
                     "GoGitActionCache fetch {url} with ref {ref_} at {} resolved to {sha}",
                     git_path.display()
@@ -128,6 +142,7 @@ impl ActionCache for LoggedCache<'_> {
                 if let Some(offline) = &self.offline
                     && let Some(sha) = offline.cached_sha(cache_dir, ref_)
                 {
+                    self.set_source("cache");
                     self.logger.emit_with_extra(
                         LogLevel::Debug,
                         format!("Reused cached ref {ref_} for {url} after offline fetch failure"),
@@ -151,6 +166,7 @@ impl ActionCache for LoggedCache<'_> {
     ) -> Result<Vec<u8>, ActionCacheError> {
         if let Some(local) = &self.local {
             if let Some(destination) = local.matched_destination(cache_dir, sha) {
+                self.set_source("local-repository");
                 self.logger.info(format!(
                     "LocalRepositoryCache read cachedir {cache_dir} with ref {sha} and subpath '{include_prefix}' from {destination}"
                 ));
@@ -244,14 +260,42 @@ impl ActionStep {
             ]),
         );
         let cache = self.cache(rc, logger);
-        let sha = cache
-            .fetch(&cache_dir, &repo_url, &remote.ref_, &fetch_token)
-            .map_err(|error| RunnerError::Message {
-                message: format!(
+        let sha = match cache.fetch(&cache_dir, &repo_url, &remote.ref_, &fetch_token) {
+            Ok(sha) => sha,
+            Err(error) => {
+                let message = format!(
                     "failed to fetch \"{repo_url}\" version \"{}\": {error}",
                     remote.ref_
+                );
+                logger.engine(
+                    "engine_action_resolved",
+                    "Failed to resolve remote action",
+                    BTreeMap::from([
+                        ("action".to_owned(), serde_json::json!(self.step.uses)),
+                        ("source".to_owned(), serde_json::json!("fetch")),
+                        ("error".to_owned(), serde_json::json!(message)),
+                    ]),
+                );
+                return Err(RunnerError::Message { message });
+            }
+        };
+        let source = cache.source().unwrap_or_else(|| "fetch".to_owned());
+        logger.engine(
+            "engine_action_cache",
+            "Resolved remote action cache",
+            BTreeMap::from([
+                ("action".to_owned(), serde_json::json!(self.step.uses)),
+                (
+                    "offline".to_owned(),
+                    serde_json::json!(rc.config.action_offline_mode),
                 ),
-            })?;
+                (
+                    "useNewActionCache".to_owned(),
+                    serde_json::json!(rc.config.use_new_action_cache),
+                ),
+                ("cacheHit".to_owned(), serde_json::json!(source != "fetch")),
+            ]),
+        );
         self.cache_dir = cache_dir.clone();
         self.resolved_sha = Some(sha.clone());
         self.remote = Some(remote.clone());
@@ -285,23 +329,52 @@ impl ActionStep {
                 })
             }
         };
-        let action = read_action_impl(
+        let action_result = read_action_impl(
             &self.step,
             &self.action_dir,
             &remote.path,
             read_file,
             write_file,
-        )?;
-        validate_remote_action_paths(
-            &action.runs.main,
-            &action.runs.pre,
-            &action.runs.post,
-            &action.runs.image,
-            &remote.path,
         )
-        .map_err(|error| RunnerError::Message {
-            message: error.to_string(),
-        })?;
+        .and_then(|action| {
+            validate_remote_action_paths(
+                &action.runs.main,
+                &action.runs.pre,
+                &action.runs.post,
+                &action.runs.image,
+                &remote.path,
+            )
+            .map_err(|error| RunnerError::Message {
+                message: error.to_string(),
+            })?;
+            Ok(action)
+        });
+        let action = match action_result {
+            Ok(action) => {
+                logger.engine(
+                    "engine_action_resolved",
+                    "Resolved remote action",
+                    BTreeMap::from([
+                        ("action".to_owned(), serde_json::json!(self.step.uses)),
+                        ("source".to_owned(), serde_json::json!(source)),
+                        ("path".to_owned(), serde_json::json!(self.action_dir)),
+                    ]),
+                );
+                action
+            }
+            Err(error) => {
+                logger.engine(
+                    "engine_action_resolved",
+                    "Failed to resolve remote action",
+                    BTreeMap::from([
+                        ("action".to_owned(), serde_json::json!(self.step.uses)),
+                        ("source".to_owned(), serde_json::json!(source)),
+                        ("error".to_owned(), serde_json::json!(error.to_string())),
+                    ]),
+                );
+                return Err(error);
+            }
+        };
         self.action_path_env = self
             .container_action_dir(rc, &remote_action_location(&self.action_dir, &remote.path))
             .1;

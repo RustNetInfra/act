@@ -266,6 +266,8 @@ pub struct RunContext {
     pub reusable_sources: Vec<String>,
     /// Error swallowed by a composite post step so the job result still fails.
     pub pending_job_error: Option<String>,
+    /// Logger used for structured `engine_*` debug trace events.
+    pub trace_logger: Option<crate::log::RunLogger>,
 }
 
 impl fmt::Display for RunContext {
@@ -324,9 +326,36 @@ impl RunContext {
             local_repository_cache_dirs: self.local_repository_cache_dirs.clone(),
             reusable_sources: self.reusable_sources.clone(),
             pending_job_error: self.pending_job_error.clone(),
+            trace_logger: self.trace_logger.clone(),
         };
         snapshot.init_expression_evaluator();
         snapshot
+    }
+
+    /// Installs the logger used for structured engine trace events.
+    pub(crate) fn set_trace_logger(&mut self, logger: crate::log::RunLogger) {
+        self.trace_logger = Some(logger);
+    }
+
+    /// Emits an `engine_context_env` trace event for the current environment.
+    pub(crate) fn trace_context_env(&self, source: &str, env: &BTreeMap<String, String>) {
+        if let Some(logger) = &self.trace_logger {
+            logger.engine(
+                "engine_context_env",
+                "Initialized step environment",
+                BTreeMap::from([
+                    ("source".to_owned(), serde_json::json!(source)),
+                    (
+                        "envKeys".to_owned(),
+                        serde_json::json!(env.keys().cloned().collect::<Vec<_>>()),
+                    ),
+                    (
+                        "pathEntryCount".to_owned(),
+                        serde_json::json!(self.extra_path.len()),
+                    ),
+                ]),
+            );
+        }
     }
 
     /// Builds the script basename for `step_id` by prefixing each enclosing
@@ -364,7 +393,8 @@ impl RunContext {
     /// and `Config.Env` in that order (later maps win), then `ACT=true` is
     /// always set.
     pub fn get_env(&mut self) -> &mut BTreeMap<String, String> {
-        if self.env.is_none() {
+        let initialized = self.env.is_none();
+        if initialized {
             let merged = if let Some(run) = &self.run
                 && let Some(job) = run.job()
             {
@@ -377,7 +407,11 @@ impl RunContext {
         }
         let env = self.env.get_or_insert_with(BTreeMap::new);
         env.insert("ACT".to_owned(), "true".to_owned());
-        env
+        let snapshot = initialized.then(|| env.clone());
+        if let Some(snapshot) = snapshot {
+            self.trace_context_env("job", &snapshot);
+        }
+        self.env.get_or_insert_with(BTreeMap::new)
     }
 
     /// Returns the container name for the current job.

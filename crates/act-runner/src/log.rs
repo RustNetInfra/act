@@ -154,6 +154,20 @@ impl RunLogger {
         self.emit_with_extra(level, message, BTreeMap::new());
     }
 
+    /// Emits a structured engine trace event at debug level.
+    ///
+    /// The stable `event` field identifies the trace event; callers must not
+    /// put secret values or raw command payloads in the message or fields.
+    pub fn engine(
+        &self,
+        event: &str,
+        message: impl Into<String>,
+        mut fields: BTreeMap<String, JsonValue>,
+    ) {
+        fields.insert("event".to_owned(), JsonValue::String(event.to_owned()));
+        self.emit_with_extra(LogLevel::Debug, message, fields);
+    }
+
     /// Emits one event with additional flattened JSON fields.
     pub fn emit_with_extra(
         &self,

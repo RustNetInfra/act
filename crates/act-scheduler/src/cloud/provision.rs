@@ -22,6 +22,7 @@ pub(super) async fn provision_host(
     app: &AppState,
     cache: &ProviderCache,
     profile: &ProviderProfile,
+    pool_name: &str,
     shutdown: &CancellationToken,
 ) -> Result<ProvisionedHost, String> {
     if shutdown.is_cancelled() {
@@ -44,7 +45,25 @@ pub(super) async fn provision_host(
         .provision(profile, &context)
         .await
         .map_err(|error| error.to_string())?;
-    record_cloud_instance(app, profile, &created.id, "pool");
+    let created_at_ms = now_unix_ms();
+    let ledger_record = cloud_record(
+        profile,
+        &created.id,
+        &format!("pool:{pool_name}"),
+        "pool",
+        Some(pool_name),
+        None,
+        None,
+        created_at_ms,
+    );
+    if let Some(state_dir) = app.settings.state_dir.as_deref()
+        && let Err(error) = record_cloud_instance_fields(state_dir, &ledger_record)
+    {
+        eprintln!(
+            "warning: failed to record cloud instance {}: {error}",
+            created.id
+        );
+    }
     let prepared = {
         let provider = provider.clone();
         let profile = profile.clone();
@@ -65,6 +84,8 @@ pub(super) async fn provision_host(
             address,
             profile: profile.clone(),
             provider,
+            created_at_ms,
+            last_used_ms: created_at_ms,
         }),
         Err(error) => {
             match provider.destroy(profile, &created.id).await {

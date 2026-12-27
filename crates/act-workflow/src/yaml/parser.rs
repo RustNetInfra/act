@@ -6,7 +6,7 @@
 
 use super::YamlError;
 use super::ast::{Ast, NodeId, NodeKind};
-use saphyr_parser::{Event, Parser, Tag};
+use saphyr_parser::{Event, Parser, ScalarStyle, Tag};
 use std::collections::HashMap;
 
 const MAX_AST_DEPTH: usize = 256;
@@ -44,7 +44,23 @@ pub(crate) fn parse_ast(input: &str) -> Result<(Ast, NodeId), YamlError> {
     let mut ast = Ast::new();
     let mut anchors = HashMap::new();
     let root = build_node(&events, &mut index, &mut ast, &mut anchors, 0)?;
+    if is_implicit_empty_scalar(ast.node(root))
+        && let Some((next_event, next_span)) = events.get(index)
+        && matches!(next_event, Event::DocumentEnd | Event::StreamEnd)
+    {
+        let node = ast.node_mut(root);
+        node.line = next_span.start.line();
+        node.column = next_span.start.col() + 1;
+    }
     Ok((ast, root))
+}
+
+fn is_implicit_empty_scalar(node: &super::ast::Node) -> bool {
+    node.tag.is_none()
+        && matches!(
+            &node.kind,
+            NodeKind::Scalar { value, style } if value.is_empty() && *style == ScalarStyle::Plain
+        )
 }
 
 fn build_node(
@@ -155,11 +171,45 @@ fn build_node(
 }
 
 fn format_tag(tag: &Tag) -> String {
-    if tag.handle == "tag:yaml.org,2002:" {
-        format!("!!{}", tag.suffix)
+    let full = format!("{}{}", tag.handle, tag.suffix);
+    if let Some(suffix) = full.strip_prefix("tag:yaml.org,2002:") {
+        format!("!!{suffix}")
+    } else if tag.handle.is_empty() {
+        if tag.suffix == "!" {
+            "!".to_owned()
+        } else {
+            tag.suffix.clone()
+        }
     } else if tag.handle == "!" {
         format!("!{}", tag.suffix)
     } else {
-        format!("{}{}", tag.handle, tag.suffix)
+        full
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(handle: &str, suffix: &str) -> Tag {
+        Tag {
+            handle: handle.to_owned(),
+            suffix: suffix.to_owned(),
+        }
+    }
+
+    #[test]
+    fn format_tag_canonicalizes_core_and_local_handles() {
+        assert_eq!(format_tag(&tag("tag:yaml.org,2002:", "str")), "!!str");
+        assert_eq!(format_tag(&tag("", "tag:yaml.org,2002:str")), "!!str");
+        assert_eq!(format_tag(&tag("tag:yaml.org,2002:", "int")), "!!int");
+        assert_eq!(format_tag(&tag("!", "foo")), "!foo");
+        assert_eq!(format_tag(&tag("", "!")), "!");
+        assert_eq!(format_tag(&tag("!", "")), "!");
+        assert_eq!(
+            format_tag(&tag("", "tag:example.com,2024:foo")),
+            "tag:example.com,2024:foo"
+        );
+        assert_eq!(format_tag(&tag("!e!", "foo")), "!e!foo");
     }
 }

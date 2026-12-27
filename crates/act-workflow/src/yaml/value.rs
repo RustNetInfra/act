@@ -2,6 +2,7 @@
 
 use super::YamlError;
 use super::ast::{Ast, NodeId, NodeKind};
+use super::decode_binary;
 use saphyr_parser::ScalarStyle;
 
 const MAX_VALUE_DEPTH: usize = 256;
@@ -58,9 +59,7 @@ fn convert(ast: &Ast, id: NodeId, depth: usize) -> Result<RawValue, YamlError> {
     match &node.kind {
         NodeKind::Alias(Some(target)) => convert(ast, *target, depth + 1),
         NodeKind::Alias(None) => Err(YamlError::UnresolvedAlias),
-        NodeKind::Scalar { value, style } => {
-            Ok(classify_scalar(value, *style, node.tag.as_deref()))
-        }
+        NodeKind::Scalar { value, style } => classify_scalar(value, *style, node.tag.as_deref()),
         NodeKind::Sequence(items) => {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
@@ -147,7 +146,7 @@ fn key_string(ast: &Ast, id: NodeId, depth: usize) -> Result<String, YamlError> 
     let node = ast.node(id);
     match &node.kind {
         NodeKind::Scalar { value, style } => {
-            match classify_scalar(value, *style, node.tag.as_deref()) {
+            match classify_scalar(value, *style, node.tag.as_deref())? {
                 RawValue::Null => Ok(String::new()),
                 RawValue::Bool(flag) => Ok(flag.to_string()),
                 RawValue::Number(number) => Ok(number),
@@ -161,9 +160,14 @@ fn key_string(ast: &Ast, id: NodeId, depth: usize) -> Result<String, YamlError> 
     }
 }
 
-fn classify_scalar(value: &str, style: ScalarStyle, tag: Option<&str>) -> RawValue {
+fn classify_scalar(
+    value: &str,
+    style: ScalarStyle,
+    tag: Option<&str>,
+) -> Result<RawValue, YamlError> {
     if let Some(tag) = tag {
-        return match tag {
+        return Ok(match tag {
+            "!!binary" => RawValue::String(decode_binary(value)?),
             "!!str" | "!!merge" => RawValue::String(value.to_string()),
             "!!null" => RawValue::Null,
             "!!bool" => match value {
@@ -172,18 +176,18 @@ fn classify_scalar(value: &str, style: ScalarStyle, tag: Option<&str>) -> RawVal
             },
             "!!int" | "!!float" => RawValue::Number(value.to_string()),
             _ => RawValue::String(value.to_string()),
-        };
+        });
     }
     if style != ScalarStyle::Plain {
-        return RawValue::String(value.to_string());
+        return Ok(RawValue::String(value.to_string()));
     }
-    match value {
+    Ok(match value {
         "" | "~" | "null" | "Null" | "NULL" => RawValue::Null,
         "true" | "True" | "TRUE" => RawValue::Bool(true),
         "false" | "False" | "FALSE" => RawValue::Bool(false),
         other if is_yaml_number(other) => RawValue::Number(other.to_string()),
         other => RawValue::String(other.to_string()),
-    }
+    })
 }
 
 fn is_yaml_number(value: &str) -> bool {

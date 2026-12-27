@@ -155,6 +155,7 @@ dependencies = [
  "act-runner",
  "act-worker",
  "act-workflow",
+ "async-trait",
  "axum",
  "getrandom 0.4.4",
  "rcgen",
@@ -198,6 +199,7 @@ name = "act-workflow"
 version = "0.3.0"
 dependencies = [
  "act-expr",
+ "base64 0.22.1",
  "regex",
  "saphyr-parser",
  "serde",

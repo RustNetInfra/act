@@ -249,6 +249,9 @@ impl ActionStep {
             local_repository_cache_dirs: parent.local_repository_cache_dirs.clone(),
             ..RunContext::default()
         };
+        if let Some(logger) = parent.trace_logger.clone() {
+            composite_rc.set_trace_logger(logger);
+        }
         composite_rc.init_expression_evaluator();
         let mut steps = Vec::new();
         let mut error = None;

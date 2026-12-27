@@ -2,14 +2,17 @@
 
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_on_demand_job(
     app: Arc<AppState>,
     cache: ProviderCache,
     target: ResolvedJobTarget,
     lease: JobLease,
     worker_id: String,
+    reservation_id: String,
+    mapping: String,
     shutdown: CancellationToken,
-) {
+) -> (Option<String>, bool) {
     let cancellation = CancellationToken::new();
     let monitor = spawn_lease_monitor(
         app.clone(),
@@ -24,35 +27,44 @@ pub(super) async fn run_on_demand_job(
         shutdown_token.cancelled().await;
         cancel_on_shutdown.cancel();
     });
-    let completion = match run_on_demand_inner(
+    let (result, instance_id, destroyed) = run_on_demand_inner(
         &app,
         &cache,
         &target.profile,
         &lease,
         &worker_id,
+        &reservation_id,
+        &mapping,
         &cancellation,
         &shutdown,
     )
-    .await
-    {
+    .await;
+    let completion = match result {
         Ok(completion) => completion,
         Err(error) => failure_completion(&lease, error),
     };
     finish_lease(&app, &worker_id, &lease, &completion).await;
     shutdown_watcher.abort();
     finish_monitor(monitor, &app, &worker_id).await;
+    (instance_id, destroyed)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_on_demand_inner(
     app: &Arc<AppState>,
     cache: &ProviderCache,
     profile: &ProviderProfile,
     lease: &JobLease,
     worker_id: &str,
+    reservation_id: &str,
+    mapping: &str,
     cancellation: &CancellationToken,
     shutdown: &CancellationToken,
-) -> Result<JobCompletion, String> {
-    let provider = resolve_provider(cache, profile).await?;
+) -> (Result<JobCompletion, String>, Option<String>, bool) {
+    let provider = match resolve_provider(cache, profile).await {
+        Ok(provider) => provider,
+        Err(error) => return (Err(error), None, false),
+    };
     let context = ProvisionContext {
         run_id: lease.job.run_id.clone(),
         job_key: lease.job.job_key.clone(),
@@ -62,19 +74,32 @@ pub(super) async fn run_on_demand_inner(
             lease.job.run_id, lease.job.job_key, lease.attempt
         ),
     };
-    let created = provider
-        .provision(profile, &context)
-        .await
-        .map_err(|error| error.to_string())?;
-    record_cloud_instance(
-        app,
+    let created = match provider.provision(profile, &context).await {
+        Ok(created) => created,
+        Err(error) => return (Err(error.to_string()), None, false),
+    };
+    let created_at_ms = now_unix_ms();
+    let record = cloud_record(
         profile,
         &created.id,
         &format!(
             "run:{}:{}:{}",
             lease.job.run_id, lease.job.job_key, lease.attempt
         ),
+        "on-demand",
+        None,
+        Some(mapping),
+        Some(reservation_id),
+        created_at_ms,
     );
+    if let Some(state_dir) = app.settings.state_dir.as_deref()
+        && let Err(error) = record_cloud_instance_fields(state_dir, &record)
+    {
+        eprintln!(
+            "warning: failed to record cloud instance {}: {error}",
+            created.id
+        );
+    }
     let result = run_on_created_instance(
         app,
         provider.clone(),
@@ -86,18 +111,22 @@ pub(super) async fn run_on_demand_inner(
         shutdown,
     )
     .await;
-    match provider.destroy(profile, &created.id).await {
+    let destroyed = match provider.destroy(profile, &created.id).await {
         Ok(()) => {
             if let Some(state_dir) = app.settings.state_dir.as_deref() {
                 remove_cloud_instance(state_dir, &created.id);
             }
+            true
         }
-        Err(error) => eprintln!(
-            "warning: failed to destroy on-demand instance {} for run {}/{}: {error}",
-            created.id, lease.job.run_id, lease.job.job_key
-        ),
-    }
-    result
+        Err(error) => {
+            eprintln!(
+                "warning: failed to destroy on-demand instance {} for run {}/{}: {error}",
+                created.id, lease.job.run_id, lease.job.job_key
+            );
+            false
+        }
+    };
+    (result, Some(created.id), destroyed)
 }
 
 #[allow(clippy::too_many_arguments)]

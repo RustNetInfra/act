@@ -748,6 +748,12 @@ pub async fn start_job_container(
             &[],
             &network_name,
         );
+        let container_name = plan
+            .spec
+            .name
+            .as_ref()
+            .map(|name| name.as_str().to_owned())
+            .unwrap_or_default();
         let id = create_container_if_needed(config, runtime.as_ref(), &plan.spec).await?;
         log_create_or_run(
             logger,
@@ -757,6 +763,24 @@ pub async fn start_job_container(
             &[],
             &[],
             &network_name,
+        );
+        logger.engine(
+            "engine_container",
+            "Started service container",
+            std::collections::BTreeMap::from([
+                ("phase".to_owned(), serde_json::json!("service")),
+                ("image".to_owned(), serde_json::json!(plan.image.as_str())),
+                (
+                    "containerName".to_owned(),
+                    serde_json::json!(container_name),
+                ),
+                ("dryrun".to_owned(), serde_json::json!(config.dryrun)),
+                (
+                    "reuse".to_owned(),
+                    serde_json::json!(config.reuse_containers),
+                ),
+                ("outcome".to_owned(), serde_json::json!("started")),
+            ]),
         );
         start_container_if_needed(config, runtime.as_ref(), id.as_ref()).await?;
         if !config.dryrun

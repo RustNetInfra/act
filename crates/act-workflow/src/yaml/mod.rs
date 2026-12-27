@@ -105,4 +105,63 @@ pub enum YamlError {
     /// A mapping used a non-scalar key.
     #[error("mapping keys must be scalars")]
     NonScalarKey,
+    /// An explicit `!!binary` scalar is not valid base64.
+    #[error("yaml: !!binary value contains invalid base64 data")]
+    BinaryBase64,
+    /// An explicit `!!binary` scalar decodes to bytes that are not UTF-8.
+    #[error("yaml: !!binary value is not valid UTF-8")]
+    BinaryUtf8,
+}
+
+/// Decodes an explicit `!!binary` scalar as UTF-8 text.
+///
+/// CR and LF characters inside the base64 payload are ignored, matching Go's
+/// `base64.StdEncoding.DecodeString`; other whitespace and padding rules stay
+/// strict.
+///
+/// # Errors
+///
+/// Returns [`YamlError::BinaryBase64`] for invalid base64 and
+/// [`YamlError::BinaryUtf8`] when decoded bytes are not UTF-8.
+pub(crate) fn decode_binary(value: &str) -> Result<String, YamlError> {
+    use base64::Engine;
+    let cleaned: String = value
+        .chars()
+        .filter(|character| !matches!(character, '\r' | '\n'))
+        .collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .map_err(|_| YamlError::BinaryBase64)?;
+    String::from_utf8(bytes).map_err(|_| YamlError::BinaryUtf8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_only_documents_parse_as_null() {
+        assert_eq!(parse_yaml_value("---").expect("marker"), RawValue::Null);
+        assert_eq!(
+            parse_yaml_value("---\n").expect("marker newline"),
+            RawValue::Null
+        );
+        assert_eq!(parse_yaml_value("").expect("empty"), RawValue::Null);
+        assert_eq!(
+            parse_yaml_value("   \n").expect("whitespace"),
+            RawValue::Null
+        );
+    }
+
+    #[test]
+    fn explicit_binary_decodes_utf8_and_honors_line_breaks() {
+        assert_eq!(
+            parse_yaml_value("!!binary aGVsbG8=").expect("binary hello"),
+            RawValue::String("hello".to_owned())
+        );
+        assert_eq!(
+            parse_yaml_value("!!binary |\n  aGVs\n  bG8=\n").expect("binary block"),
+            RawValue::String("hello".to_owned())
+        );
+    }
 }

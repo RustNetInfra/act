@@ -17,6 +17,18 @@ pub(super) struct PersistedCloudInstance {
     pub(super) region: String,
     pub(super) zone: Option<String>,
     pub(super) context: String,
+    #[serde(default)]
+    pub(super) role: Option<String>,
+    #[serde(default)]
+    pub(super) pool: Option<String>,
+    #[serde(default)]
+    pub(super) mapping: Option<String>,
+    #[serde(default)]
+    pub(super) reservation_id: Option<String>,
+    #[serde(default)]
+    pub(super) created_at_ms: u64,
+    #[serde(default)]
+    pub(super) last_used_ms: u64,
 }
 
 pub(super) fn cloud_instance_file(state_dir: &Path, instance_id: &str) -> PathBuf {
@@ -35,25 +47,37 @@ pub(super) fn cloud_instance_file(state_dir: &Path, instance_id: &str) -> PathBu
         .join(format!("{safe}.json"))
 }
 
-pub(super) fn record_cloud_instance(
-    app: &AppState,
+pub(super) fn record_cloud_instance_fields(
+    state_dir: &Path,
+    record: &PersistedCloudInstance,
+) -> Result<(), String> {
+    write_cloud_record(state_dir, record)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cloud_record(
     profile: &ProviderProfile,
     instance_id: &str,
     context: &str,
-) {
-    let Some(state_dir) = app.settings.state_dir.as_deref() else {
-        return;
-    };
-    let record = PersistedCloudInstance {
+    role: &str,
+    pool: Option<&str>,
+    mapping: Option<&str>,
+    reservation_id: Option<&str>,
+    created_at_ms: u64,
+) -> PersistedCloudInstance {
+    PersistedCloudInstance {
         instance_id: instance_id.to_owned(),
         profile_kind: profile.kind.as_str().to_owned(),
         profile_name: profile.name.clone(),
         region: profile.region.clone(),
         zone: profile.zone.clone(),
         context: context.to_owned(),
-    };
-    if let Err(error) = write_cloud_record(state_dir, &record) {
-        eprintln!("warning: failed to record cloud instance {instance_id}: {error}");
+        role: Some(role.to_owned()),
+        pool: pool.map(str::to_owned),
+        mapping: mapping.map(str::to_owned),
+        reservation_id: reservation_id.map(str::to_owned),
+        created_at_ms,
+        last_used_ms: created_at_ms,
     }
 }
 

@@ -260,6 +260,16 @@ impl CommandHandler {
                 ("raw".to_owned(), json!(line)),
             ]);
             logger.emit_with_extra(LogLevel::Info, format!("  \u{2699}  {line}"), extra);
+            logger.engine(
+                "engine_command",
+                "Handled workflow command",
+                BTreeMap::from([
+                    ("command".to_owned(), json!(parsed.command)),
+                    ("applied".to_owned(), json!(false)),
+                    ("blocked".to_owned(), json!(true)),
+                    ("reason".to_owned(), json!("disabled")),
+                ]),
+            );
             return false;
         }
         let command = parsed.command;
@@ -270,6 +280,9 @@ impl CommandHandler {
             .map(|(key, value)| (key.clone(), unescape_command_property(value)))
             .collect();
         let extra = command_extra(&command, &kv_pairs, &arg, line);
+        let mut applied = true;
+        let mut blocked = false;
+        let mut command_reason: Option<&str> = None;
         match command.as_str() {
             "set-env" => {
                 if rc
@@ -279,6 +292,8 @@ impl CommandHandler {
                     .map(String::as_str)
                     != Some("true")
                 {
+                    applied = false;
+                    command_reason = Some("disabled");
                     logger.emit_with_extra(
                         LogLevel::Error,
                         "The `set-env` command is disabled. Please upgrade to using Environment Files or opt into unsafe commands by setting the `ACTIONS_ALLOW_UNSECURE_COMMANDS` environment variable to `true`.",
@@ -287,6 +302,9 @@ impl CommandHandler {
                 } else {
                     let name = kv_pairs.get("name").map(String::as_str).unwrap_or("");
                     if is_blocked_env_name(name) {
+                        applied = false;
+                        blocked = true;
+                        command_reason = Some("blocked");
                         logger.emit_with_extra(
                             LogLevel::Error,
                             format!(
@@ -311,6 +329,8 @@ impl CommandHandler {
                     .map(String::as_str)
                     != Some("true")
                 {
+                    applied = false;
+                    command_reason = Some("disabled");
                     logger.emit_with_extra(
                         LogLevel::Error,
                         "The `add-path` command is disabled. Please upgrade to using Environment Files or opt into unsafe commands by setting the `ACTIONS_ALLOW_UNSECURE_COMMANDS` environment variable to `true`.",
@@ -346,13 +366,30 @@ impl CommandHandler {
                 let name = kv_pairs.get("name").map(String::as_str).unwrap_or("");
                 apply_save_state(rc, name, &arg);
             }
-            "add-matcher" => logger.emit_with_extra(
-                LogLevel::Info,
-                format!("  \u{2753} add-matcher {arg}"),
-                extra,
-            ),
-            _ => logger.emit_with_extra(LogLevel::Info, format!("  \u{2753}  {line}"), extra),
+            "add-matcher" => {
+                applied = false;
+                command_reason = Some("unsupported");
+                logger.emit_with_extra(
+                    LogLevel::Info,
+                    format!("  \u{2753} add-matcher {arg}"),
+                    extra,
+                )
+            }
+            _ => {
+                applied = false;
+                command_reason = Some("unsupported");
+                logger.emit_with_extra(LogLevel::Info, format!("  \u{2753}  {line}"), extra)
+            }
         }
+        let mut fields = BTreeMap::from([
+            ("command".to_owned(), json!(command)),
+            ("applied".to_owned(), json!(applied)),
+            ("blocked".to_owned(), json!(blocked)),
+        ]);
+        if let Some(reason) = command_reason {
+            fields.insert("reason".to_owned(), json!(reason));
+        }
+        logger.engine("engine_command", "Handled workflow command", fields);
         false
     }
 }

@@ -460,4 +460,25 @@ mod tests {
         assert_eq!(parsed["msg"], "token=*** \u{1b}]0;title\u{7}");
         assert_eq!(parsed["job"], "job-***");
     }
+
+    #[test]
+    fn json_formatter_round_trips_engine_trace_event_fields() {
+        let mut event = LogEvent::new(timestamp(), LogLevel::Debug, "Evaluated expression");
+        event.job = Some("build".to_owned());
+        event.job_id = Some("job-0".to_owned());
+        event.extra.insert(
+            "event".to_owned(),
+            serde_json::json!("engine_expression_evaluated"),
+        );
+        event
+            .extra
+            .insert("statusCheck".to_owned(), serde_json::json!("default"));
+        event.extra.insert("ok".to_owned(), serde_json::json!(true));
+        let line = JsonFormatter::new().format(&event);
+        let parsed: Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(parsed["event"], "engine_expression_evaluated");
+        assert_eq!(parsed["statusCheck"], "default");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["level"], "debug");
+    }
 }

@@ -167,6 +167,16 @@ impl RunningServices {
                 "artifact server started",
                 info.fields("service_start", "start"),
             );
+            logger.engine(
+                "engine_service_start",
+                "Started artifact service",
+                BTreeMap::from([
+                    ("serviceId".to_owned(), json!("artifact")),
+                    ("image".to_owned(), Value::Null),
+                    ("healthCheck".to_owned(), json!(false)),
+                    ("outcome".to_owned(), json!("started")),
+                ]),
+            );
             services.artifact = Some(server);
             services.artifact_info = Some(info);
         }
@@ -237,6 +247,16 @@ impl RunningServices {
                 LogLevel::Info,
                 "cache server started",
                 info.fields("service_start", "start"),
+            );
+            logger.engine(
+                "engine_service_start",
+                "Started cache service",
+                BTreeMap::from([
+                    ("serviceId".to_owned(), json!("cache")),
+                    ("image".to_owned(), Value::Null),
+                    ("healthCheck".to_owned(), json!(false)),
+                    ("outcome".to_owned(), json!("started")),
+                ]),
             );
             let cache_url = format!("{}/", server.external_url());
             services.cache = Some(server);
@@ -408,7 +428,7 @@ mod tests {
         let cache_port = services.cache.as_ref().expect("cache").actual_port();
         {
             let events = sink.events.lock().expect("lock");
-            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events.len(), 4, "{events:?}");
             let artifact = events
                 .iter()
                 .find(|event| event.extra.get("service") == Some(&json!("artifact")))
@@ -448,7 +468,7 @@ mod tests {
         }
         services.shutdown_with_logger(&logger).await;
         let events = sink.events.lock().expect("lock");
-        assert_eq!(events.len(), 4, "{events:?}");
+        assert_eq!(events.len(), 6, "{events:?}");
         for service in ["artifact", "cache"] {
             let stop = events
                 .iter()

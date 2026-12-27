@@ -8,13 +8,33 @@ impl ActionStep {
         rc: &mut RunContext,
         logger: &RunLogger,
     ) -> Result<(), RunnerError> {
-        let action_dir =
-            resolve_local_action_dir(&rc.config.workdir, &self.step.uses).map_err(|error| {
-                RunnerError::Message {
-                    message: error.to_string(),
-                }
-            })?;
+        let action_dir = match resolve_local_action_dir(&rc.config.workdir, &self.step.uses) {
+            Ok(action_dir) => action_dir,
+            Err(error) => {
+                let message = error.to_string();
+                logger.engine(
+                    "engine_action_resolve",
+                    "Failed to resolve local action",
+                    BTreeMap::from([
+                        ("uses".to_owned(), serde_json::json!(self.step.uses)),
+                        ("path".to_owned(), serde_json::Value::Null),
+                        ("found".to_owned(), serde_json::json!(false)),
+                        ("error".to_owned(), serde_json::json!(message)),
+                    ]),
+                );
+                return Err(RunnerError::Message { message });
+            }
+        };
         self.action_dir = action_dir.to_string_lossy().into_owned();
+        logger.engine(
+            "engine_action_resolve",
+            "Resolved local action",
+            BTreeMap::from([
+                ("uses".to_owned(), serde_json::json!(self.step.uses)),
+                ("path".to_owned(), serde_json::json!(self.action_dir)),
+                ("found".to_owned(), serde_json::json!(true)),
+            ]),
+        );
         logger.emit_with_extra(
             LogLevel::Debug,
             format!(

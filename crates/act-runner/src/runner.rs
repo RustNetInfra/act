@@ -260,6 +260,16 @@ impl Runner {
         let runtime = self.runtime.clone();
         let local_cache_dirs = self.local_repository_cache_dirs.clone();
         let mut max_job_name_len = 0usize;
+        let job_count: usize = plan.stages.iter().map(|stage| stage.runs.len()).sum();
+        base_logger.engine(
+            "engine_plan_start",
+            "Starting workflow plan",
+            BTreeMap::from([
+                ("eventName".to_owned(), json!(self.config.event_name)),
+                ("stageCount".to_owned(), json!(plan.stages.len())),
+                ("jobCount".to_owned(), json!(job_count)),
+            ]),
+        );
 
         for stage_index in 0..plan.stages.len() {
             // Matrices and names are evaluated when the stage executor runs,
@@ -344,9 +354,16 @@ impl Runner {
                 }
             }
             if let Some(error) = first_error {
+                base_logger.engine(
+                    "engine_plan_complete",
+                    "Completed workflow plan",
+                    BTreeMap::from([
+                        ("result".to_owned(), json!("failure")),
+                        ("completedJobs".to_owned(), json!(0usize)),
+                    ]),
+                );
                 return Err(error);
             }
-
             for (run_index, outcome) in stage_results.into_iter().enumerate() {
                 let Some(outcome) = outcome else {
                     continue;
@@ -375,6 +392,32 @@ impl Runner {
                 apply_run_outcome(plan, stage_index, run_index, aggregated, Some(outputs));
             }
         }
+        let result = if cancellation.is_cancelled() {
+            "cancelled"
+        } else if plan
+            .stages
+            .iter()
+            .flat_map(|stage| stage.runs.iter())
+            .any(|run| run.job().is_some_and(|job| job.result == "failure"))
+        {
+            "failure"
+        } else {
+            "success"
+        };
+        let completed_jobs = plan
+            .stages
+            .iter()
+            .flat_map(|stage| stage.runs.iter())
+            .filter(|run| run.job().is_some_and(|job| !job.result.is_empty()))
+            .count();
+        base_logger.engine(
+            "engine_plan_complete",
+            "Completed workflow plan",
+            BTreeMap::from([
+                ("result".to_owned(), json!(result)),
+                ("completedJobs".to_owned(), json!(completed_jobs)),
+            ]),
+        );
         handle_failure(plan)
     }
 
@@ -398,6 +441,7 @@ impl Runner {
                     caller,
                     local_cache_dirs,
                 );
+                strategy_rc.set_trace_logger(base_logger.clone());
                 strategy_rc.init_expression_evaluator();
                 let mut raw_matrix = job
                     .strategy
@@ -443,6 +487,48 @@ impl Runner {
             } else {
                 max_parallel as usize
             };
+            let fail_fast = job
+                .strategy
+                .as_ref()
+                .is_none_or(|strategy| bool_text(&strategy.fail_fast_string, true));
+            let matrix_keys: Vec<String> = job
+                .strategy
+                .as_ref()
+                .and_then(|strategy| match &strategy.raw_matrix {
+                    RawValue::Mapping(entries) => {
+                        Some(entries.iter().map(|(key, _)| key.clone()).collect())
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    raw_matrixes
+                        .first()
+                        .map(|matrix| matrix.keys().cloned().collect())
+                })
+                .unwrap_or_default();
+            base_logger.engine(
+                "engine_matrix_evaluated",
+                "Evaluated job matrix",
+                BTreeMap::from([
+                    ("job_id".to_owned(), json!(run.job_id)),
+                    ("matrixKeys".to_owned(), json!(matrix_keys)),
+                    ("memberCount".to_owned(), json!(raw_matrixes.len())),
+                    ("selectedCount".to_owned(), json!(selected.len())),
+                    (
+                        "maxParallel".to_owned(),
+                        json!(if job.strategy.is_some() {
+                            Some(max_parallel)
+                        } else {
+                            None
+                        }),
+                    ),
+                    ("failFast".to_owned(), json!(fail_fast)),
+                    (
+                        "filtered".to_owned(),
+                        json!(selected.len() != raw_matrixes.len()),
+                    ),
+                ]),
+            );
             let mut members = Vec::with_capacity(selected.len());
             for (index, raw_matrix) in selected.iter().enumerate() {
                 let matrix: BTreeMap<String, Value> = raw_matrix
@@ -461,6 +547,7 @@ impl Runner {
                     caller,
                     local_cache_dirs,
                 );
+                rc.set_trace_logger(base_logger.clone());
                 rc.init_expression_evaluator();
                 let mut name = rc.new_expression_evaluator().interpolate(&run.to_string());
                 let job_name = name.clone();
@@ -474,6 +561,16 @@ impl Runner {
                 } else {
                     format!("{workflow_name}/{name}")
                 };
+                base_logger.engine(
+                    "engine_matrix_member",
+                    "Expanded job matrix member",
+                    BTreeMap::from([
+                        ("job_id".to_owned(), json!(run.job_id)),
+                        ("index".to_owned(), json!(index)),
+                        ("matrix".to_owned(), json!(matrix_fields)),
+                        ("jobName".to_owned(), json!(job_name)),
+                    ]),
+                );
                 members.push(PreparedMember {
                     matrix,
                     matrix_fields,
@@ -482,10 +579,6 @@ impl Runner {
                     full_name,
                 });
             }
-            let fail_fast = job
-                .strategy
-                .as_ref()
-                .is_none_or(|strategy| bool_text(&strategy.fail_fast_string, true));
             prepared_stage.push(PreparedRun {
                 max_parallel,
                 fail_fast,
@@ -559,8 +652,20 @@ async fn execute_run_group(
                     Some(member.matrix_fields.clone()),
                     config.dryrun,
                 );
+                rc.set_trace_logger(logger.clone());
                 rc.init_expression_evaluator();
                 let group = evaluate_concurrency(&mut rc);
+                if let Some((group, cancel_in_progress)) = &group {
+                    logger.engine(
+                        "engine_job_concurrency",
+                        "Evaluated job concurrency",
+                        BTreeMap::from([
+                            ("jobId".to_owned(), json!(plan_run.job_id)),
+                            ("group".to_owned(), json!(group)),
+                            ("cancelInProgress".to_owned(), json!(cancel_in_progress)),
+                        ]),
+                    );
+                }
                 let result = if let Some((group, cancel_in_progress)) = group {
                     match concurrency.acquire(group, cancel_in_progress, &token).await {
                         Some(_guard) => {
@@ -994,19 +1099,8 @@ fn apply_job_policy(rc: &mut RunContext, logger: &RunLogger) {
     );
     let token_allowed = permissions
         .as_ref()
-        .is_none_or(crate::job_policy::PermissionSet::allows_any);
-    let narrowed_permissions = permissions
-        .as_ref()
-        .filter(|set| set.all == crate::job_policy::Access::None)
-        .map(|set| {
-            let scope_list = set
-                .scopes
-                .iter()
-                .map(|(scope, access)| format!("{scope}: {}", access_label(*access)))
-                .collect::<Vec<_>>();
-            (scope_list, permissions_summary(set))
-        });
-    rc.config.permission_ceiling = permissions;
+        .is_none_or(crate::job_policy::PermissionSet::is_unrestricted);
+    rc.config.permission_ceiling = permissions.clone();
     if !token_allowed {
         rc.config.token.clear();
     }
@@ -1057,50 +1151,55 @@ fn apply_job_policy(rc: &mut RunContext, logger: &RunLogger) {
     }
     let token_exposed = token_allowed && !rc.config.token.is_empty();
     if token_exposed {
+        let mut fields = BTreeMap::from([
+            ("event".to_owned(), json!("engine_job_policy")),
+            ("tokenExposed".to_owned(), json!(true)),
+            ("tokenSource".to_owned(), json!("github.token")),
+            ("tokenNarrowingEnforced".to_owned(), json!(false)),
+        ]);
+        if let Some(permissions) = permissions.as_ref() {
+            fields.insert(
+                "effectivePermissions".to_owned(),
+                permissions_summary(permissions),
+            );
+        }
         logger.emit_with_extra(
             LogLevel::Debug,
             "GITHUB_TOKEN is exposed to the job",
-            BTreeMap::from([
-                ("tokenExposed".to_owned(), json!(true)),
-                ("tokenSource".to_owned(), json!("github.token")),
-            ]),
+            fields,
         );
     } else if !token_allowed {
         logger.emit_with_extra(
             LogLevel::Debug,
-            "GITHUB_TOKEN exposure suppressed because effective permissions allow no scopes",
+            "GITHUB_TOKEN exposure suppressed because effective permissions are narrower than write-all and an opaque token cannot be narrowed per scope",
             BTreeMap::from([
+                ("event".to_owned(), json!("engine_job_policy")),
                 ("tokenExposed".to_owned(), json!(false)),
-                ("tokenSuppressionReason".to_owned(), json!("permissions")),
+                ("tokenSuppressionReason".to_owned(), json!("opaque-permissions")),
+                (
+                    "effectivePermissions".to_owned(),
+                    permissions_summary(permissions.as_ref().expect("restricted policy is Some")),
+                ),
+                ("tokenNarrowingEnforced".to_owned(), json!(false)),
             ]),
         );
     } else {
+        let mut fields = BTreeMap::from([
+            ("event".to_owned(), json!("engine_job_policy")),
+            ("tokenExposed".to_owned(), json!(false)),
+            ("tokenSuppressionReason".to_owned(), json!("no-token")),
+            ("tokenNarrowingEnforced".to_owned(), json!(false)),
+        ]);
+        if let Some(permissions) = permissions.as_ref() {
+            fields.insert(
+                "effectivePermissions".to_owned(),
+                permissions_summary(permissions),
+            );
+        }
         logger.emit_with_extra(
             LogLevel::Debug,
             "GITHUB_TOKEN is not exposed because no configured token is available",
-            BTreeMap::from([
-                ("tokenExposed".to_owned(), json!(false)),
-                ("tokenSuppressionReason".to_owned(), json!("no-token")),
-            ]),
-        );
-    }
-    if let Some((scope_list, summary)) = narrowed_permissions {
-        let message = if scope_list.is_empty() {
-            "Effective permissions declare no scopes; GITHUB_TOKEN exposure is suppressed and an opaque local token cannot be narrowed".to_owned()
-        } else {
-            format!(
-                "Effective permissions are limited to [{}]; a local runner cannot narrow an opaque token per scope",
-                scope_list.join(", ")
-            )
-        };
-        logger.emit_with_extra(
-            LogLevel::Debug,
-            message,
-            BTreeMap::from([
-                ("effectivePermissions".to_owned(), summary),
-                ("tokenExposed".to_owned(), json!(token_exposed)),
-                ("tokenNarrowingEnforced".to_owned(), json!(false)),
-            ]),
+            fields,
         );
     }
 }
@@ -1114,6 +1213,11 @@ async fn execute_job(
     runtime: Option<Arc<dyn ContainerRuntime>>,
     shared_outputs: Arc<Mutex<BTreeMap<String, String>>>,
 ) -> Result<JobExecution, RunnerError> {
+    let job_id = rc
+        .run
+        .as_ref()
+        .map(|run| run.job_id.clone())
+        .unwrap_or_default();
     if rc.expr_eval.is_none() {
         rc.init_expression_evaluator();
     }
@@ -1140,6 +1244,16 @@ async fn execute_job(
         LogLevel::Debug,
         format!("Starting job '{}'", rc.job_name),
         BTreeMap::from([
+            ("continueOnError".to_owned(), json!(continue_on_error)),
+            ("timeoutMinutes".to_owned(), json!(timeout_minutes)),
+        ]),
+    );
+    logger.engine(
+        "engine_job_start",
+        "Starting job",
+        BTreeMap::from([
+            ("jobId".to_owned(), json!(job_id)),
+            ("jobName".to_owned(), json!(rc.job_name)),
             ("continueOnError".to_owned(), json!(continue_on_error)),
             ("timeoutMinutes".to_owned(), json!(timeout_minutes)),
         ]),
@@ -1182,10 +1296,30 @@ async fn execute_job(
             ));
             JobExecution::from_result("failure")
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            logger.engine(
+                "engine_job_complete",
+                "Completed job",
+                BTreeMap::from([
+                    ("jobId".to_owned(), json!(job_id)),
+                    ("result".to_owned(), json!("failure")),
+                    ("outcome".to_owned(), json!("failure")),
+                    ("continueOnError".to_owned(), json!(continue_on_error)),
+                ]),
+            );
+            return Err(error);
+        }
     };
     if was_timed_out {
         logger.error("Job timed out");
+        logger.engine(
+            "engine_job_timeout",
+            "Job timed out",
+            BTreeMap::from([
+                ("jobId".to_owned(), json!(job_id)),
+                ("timeoutMinutes".to_owned(), json!(timeout_minutes)),
+            ]),
+        );
         execution.result = Some("failure".to_owned());
         execution.raw_result = Some("failure".to_owned());
     }
@@ -1208,6 +1342,18 @@ async fn execute_job(
             ("rawResult".to_owned(), json!(execution.raw_result)),
         ]),
     );
+    let final_result = execution.result.as_deref().unwrap_or("skipped");
+    let outcome = execution.raw_result.as_deref().unwrap_or(final_result);
+    logger.engine(
+        "engine_job_complete",
+        "Completed job",
+        BTreeMap::from([
+            ("jobId".to_owned(), json!(job_id)),
+            ("result".to_owned(), json!(final_result)),
+            ("outcome".to_owned(), json!(outcome)),
+            ("continueOnError".to_owned(), json!(continue_on_error)),
+        ]),
+    );
     Ok(execution)
 }
 
@@ -1220,16 +1366,68 @@ async fn execute_job_inner(
     runtime: Option<Arc<dyn ContainerRuntime>>,
     shared_outputs: Arc<Mutex<BTreeMap<String, String>>>,
 ) -> Result<JobExecution, RunnerError> {
+    let job_id = rc
+        .run
+        .as_ref()
+        .map(|run| run.job_id.clone())
+        .unwrap_or_default();
     if rc.expr_eval.is_none() {
         rc.init_expression_evaluator();
     }
-    let enabled = rc.is_enabled()?;
+    let job_if = rc.job().map(|job| job.if_value()).unwrap_or_default();
+    let enabled = match rc.is_enabled() {
+        Ok(value) => {
+            logger.engine(
+                "engine_job_condition",
+                "Evaluated job condition",
+                BTreeMap::from([
+                    ("jobId".to_owned(), json!(job_id)),
+                    ("expression".to_owned(), json!(job_if)),
+                    ("result".to_owned(), json!(value)),
+                    ("enabled".to_owned(), json!(value)),
+                ]),
+            );
+            value
+        }
+        Err(error) => {
+            logger.engine(
+                "engine_job_condition",
+                "Evaluated job condition",
+                BTreeMap::from([
+                    ("jobId".to_owned(), json!(job_id)),
+                    ("expression".to_owned(), json!(job_if)),
+                    ("result".to_owned(), json!(false)),
+                    ("enabled".to_owned(), json!(false)),
+                    ("error".to_owned(), json!(error.to_string())),
+                ]),
+            );
+            return Err(error);
+        }
+    };
     if !enabled {
         let job_result = rc
             .run
             .as_ref()
             .and_then(|run| run.job().map(|job| job.result.clone()))
             .unwrap_or_default();
+        let invalid_job_type = rc.job().is_some_and(|job| {
+            matches!(job.job_type(), Ok(act_workflow::workflow::JobType::Invalid))
+        });
+        let reason = if job_result == "skipped" {
+            "condition"
+        } else if invalid_job_type {
+            "invalid-job-type"
+        } else {
+            "platform"
+        };
+        logger.engine(
+            "engine_job_skipped",
+            "Skipped job",
+            BTreeMap::from([
+                ("jobId".to_owned(), json!(job_id)),
+                ("reason".to_owned(), json!(reason)),
+            ]),
+        );
         if job_result == "skipped" {
             if let Some(job) = rc.job() {
                 let extra = BTreeMap::from([("jobResult".to_owned(), json!("skipped"))]);
@@ -1321,6 +1519,32 @@ async fn execute_job_inner(
     setup_logger.info("\u{2b50} Run Set up job");
     rc.container_runtime = runtime.clone();
     let host_environment = rc.is_host_env();
+    let platform = rc.runs_on_platform_names().join(",");
+    let container_image = rc.platform_image();
+    logger.engine(
+        "engine_job_mode",
+        "Selected job execution mode",
+        BTreeMap::from([
+            ("jobId".to_owned(), json!(job_id)),
+            (
+                "mode".to_owned(),
+                json!(if host_environment {
+                    "host"
+                } else {
+                    "container"
+                }),
+            ),
+            ("platform".to_owned(), json!(platform)),
+            (
+                "image".to_owned(),
+                json!(if host_environment || container_image.is_empty() {
+                    None
+                } else {
+                    Some(container_image.clone())
+                }),
+            ),
+        ]),
+    );
     logger.emit_with_extra(
         LogLevel::Debug,
         if host_environment {
@@ -1364,9 +1588,34 @@ async fn execute_job_inner(
                     .into_iter()
                     .map(|(key, value)| (key, Value::String(value)))
                     .collect();
+                logger.engine(
+                    "engine_container",
+                    "Started job container",
+                    BTreeMap::from([
+                        ("phase".to_owned(), json!("job")),
+                        ("image".to_owned(), json!(container_image)),
+                        ("containerName".to_owned(), json!(rc.job_container_name())),
+                        ("dryrun".to_owned(), json!(config.dryrun)),
+                        ("reuse".to_owned(), json!(config.reuse_containers)),
+                        ("outcome".to_owned(), json!("started")),
+                    ]),
+                );
                 rc.container_env = Some(container);
             }
             Err(error) => {
+                logger.engine(
+                    "engine_container",
+                    "Failed to start job container",
+                    BTreeMap::from([
+                        ("phase".to_owned(), json!("job")),
+                        ("image".to_owned(), json!(container_image)),
+                        ("containerName".to_owned(), json!(rc.job_container_name())),
+                        ("dryrun".to_owned(), json!(config.dryrun)),
+                        ("reuse".to_owned(), json!(config.reuse_containers)),
+                        ("outcome".to_owned(), json!("failed")),
+                        ("error".to_owned(), json!(error.to_string())),
+                    ]),
+                );
                 logger.error(error.to_string());
                 let extra = BTreeMap::from([("stepResult".to_owned(), json!("failure"))]);
                 setup_logger.emit_with_extra(
@@ -1403,6 +1652,37 @@ async fn execute_job_inner(
             }
         }
     }
+    let env_keys = rc
+        .env
+        .as_ref()
+        .map(|env| env.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    logger.engine(
+        "engine_job_context",
+        "Initialized job execution context",
+        BTreeMap::from([
+            ("jobId".to_owned(), json!(job_id)),
+            ("eventName".to_owned(), json!(rc.config.event_name)),
+            ("actor".to_owned(), json!(rc.config.actor)),
+            (
+                "matrixKeys".to_owned(),
+                json!(rc.matrix.keys().cloned().collect::<Vec<_>>()),
+            ),
+            ("envKeys".to_owned(), json!(env_keys)),
+            (
+                "secretKeys".to_owned(),
+                json!(rc.config.secrets.keys().cloned().collect::<Vec<_>>()),
+            ),
+            (
+                "githubInstance".to_owned(),
+                json!(rc.config.github_instance),
+            ),
+            (
+                "forge".to_owned(),
+                json!(format!("{:?}", rc.config.forge).to_lowercase()),
+            ),
+        ]),
+    );
     let mut pre_failed = false;
     for executor in &mut executors {
         if let Err(error) = executor

@@ -76,12 +76,14 @@ Fixture-level evidence is in [fixture-status.md](fixture-status.md).
   caller and its downstream jobs.
 - **Job-level fields**: `timeout-minutes` cancels the job and records failure;
   `continue-on-error` keeps the job's outward result green after a failure;
-  `permissions` is composed into the effective job policy and suppresses
-  `GITHUB_TOKEN` exposure when no capability remains. A local runner cannot mint
-  a narrower remote token, so per-scope reductions are not enforced against the
-  token value itself; when a job declares narrowed scopes, `--verbose` emits a
-  structured debug event with the effective scope summary and states that the
-  opaque token cannot be narrowed per scope.
+  `permissions` is composed into the effective job policy. `GITHUB_TOKEN` is
+  exposed only when the effective policy is unrestricted (`write-all` or no
+  declaration at all); any narrowed declaration (`contents: read`, `read-all`,
+  an empty policy, or a caller ceiling) fails closed by suppressing the token and
+  removing reserved `GITHUB_TOKEN` secrets. A local runner cannot mint or proxy a
+  narrower remote token, so no downscoping is attempted; `--verbose` emits a
+  structured `engine_job_policy` debug event with the effective scope summary and
+  suppression reason.
 
 ## Artifact and cache services
 
@@ -123,10 +125,16 @@ Fixture-level evidence is in [fixture-status.md](fixture-status.md).
 ## CLI, configuration, and logging
 
 - `--verbose` enables debug diagnostics for CLI, planner, socket, input, and matrix
-  handling, plus structured runner debug events for job/step lifecycle, expression
-  context setup, environment selection, action resolution and cache decisions,
-  reusable-workflow resolution, and permission/token decisions. The runner still
-  does not emit an exhaustive engine trace.
+  handling, plus the exhaustive structured runner engine trace. Every engine event
+  is a `Debug` event carrying a stable `event` field named `engine_*` covering plan
+  start/completion, matrix evaluation/members, expression/condition/interpolation
+  evaluation, job conditions/skip/policy/concurrency/mode/context/start/timeout/
+  completion, step conditions/skip/environment/start/completion, action resolution/
+  cache/stages/execution/docker containers, reusable workflow resolution/execution,
+  job/action/service containers and services, workflow commands, and context
+  environments. Events are emitted only when debug logging is enabled (`--verbose`
+  or JSON output that preserves debug events) and never contain secret/token values,
+  evaluated expression result text, or raw workflow-command argument payloads.
 - `--bug-report` prints Rust package/version/target/profile metadata for build
   information. Docker connection errors are synthesized for missing Windows named
   pipes, nonexistent Unix sockets, and generic connect failures.
@@ -151,18 +159,28 @@ Fixture-level evidence is in [fixture-status.md](fixture-status.md).
   or environment variables (`ACT_ENROLLMENT_TOKEN` for the scheduler server and
   workers, `ACT_SCHEDULER_TOKEN` for client commands). Prefer the file or
   environment forms so tokens do not appear in process listings. The scheduler
-  compares tokens in constant time, and worker tokens live in memory only, so
-  workers must re-register after a scheduler restart.
+  compares enrollment/admin tokens in constant time and persists worker tokens as
+  SHA-256 hashes, so workers survive an scheduler restart. `act-scheduler workers
+  rotate|revoke|list` administers worker identities; revoked worker ids are
+  rejected on re-registration and active leases are released using expiry
+  semantics. Workers transparently re-register once on HTTP 401 unless revoked.
+  The enrollment token still permits registering a new worker id, so revoking an
+  identity does not prevent a new id.
 - **Shared authorization**: the enrollment token also authorizes admin actions
-  (submit, status, logs, cancel, register). There is no per-worker revocation or
-  token rotation yet.
+  (submit, status, logs, cancel, register, worker list/rotate/revoke).
 - **Cloud instance recovery**: provisioned cloud instances are recorded under
-  `<state-dir>/cloud-instances/` until destroyed. On startup the scheduler
-  reconciles that ledger and destroys instances left behind by a crash, provided
-  the matching provider profile is still present in the runner configuration.
-  Pool membership and on-demand counts are not persisted; pools are rebuilt after
-  a restart. Graceful shutdown waits up to 30 seconds for in-flight tasks and up
-  to 5 seconds per pool host for destruction.
+  `<state-dir>/cloud-instances/` with role, pool, mapping, and reservation
+  metadata until destroyed. Pool membership, host timestamps, and on-demand
+  reservations are persisted in `<state-dir>/cloud-state.json`. On startup the
+  scheduler adopts healthy configured pool hosts and destroys stale,
+  unconfigured, legacy, and on-demand instances with retries. On-demand
+  reservations and concurrency counts remain reserved until destruction
+  succeeds; failed destroys retry every 5 seconds. Graceful shutdown waits up to
+  30 seconds for in-flight tasks; with a state directory it preserves pool hosts
+  for adoption instead of destroying them. Without a state directory, pool hosts
+  are destroyed on shutdown as before. A crash before a provider returns an
+  instance id cannot record that id, so that instance remains a provider-side
+  orphan.
 - **Cloud providers**: Aliyun, AWS, GCP, and Tencent provisioning is covered by
   config and request-shape unit tests only; live provisioning, SSH bootstrap, and
   pool lifecycle tests require real provider credentials and are not part of CI.
@@ -175,10 +193,17 @@ Fixture-level evidence is in [fixture-status.md](fixture-status.md).
 
 - Action metadata without `runs` or `runs.using` is rejected during action parsing,
   while schema validation accepts it as a valid-but-incomplete action.
-- Explicit `!!binary` base64 validation errors and custom non-standard YAML tags are
-  approximated.
-- Document-marker-only YAML inputs (`---`) produce a schema mapping error; the
-  implicit empty scalar is reported at the document line.
+- Explicit `!!binary` values are base64-validated and decoded as UTF-8 text; CR
+  and LF line breaks inside the payload are ignored, invalid base64 fails with
+  `yaml: !!binary value contains invalid base64 data`, and decoded non-UTF-8
+  bytes fail with `yaml: !!binary value is not valid UTF-8`.
+- Custom and unknown YAML tags preserve canonical tag text (`!!foo`, `!foo`, or
+  `!`), and typed fields report Go-compatible errors such as
+  `cannot unmarshal !!foo` `true` `into bool`; YAML 1.1 boolean spellings remain
+  accepted for string-compatible values.
+- Document-marker-only YAML inputs (`---` and `---\n`) produce
+  `Line: 2 Column 1: Expected a mapping got scalar`; their raw value still
+  parses as null.
 - `parse_action`/`parse_workflow` accept steps without `run` or `uses` as an
   invalid step type; steps with both fail schema validation.
 

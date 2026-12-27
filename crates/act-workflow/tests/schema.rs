@@ -936,6 +936,90 @@ fn go_oracle_differential_cases() {
 }
 
 #[test]
+fn marker_only_document_reports_mapping_error_at_next_line() {
+    for input in ["---", "---\n"] {
+        let workflow = workflow_error(input, false);
+        assert!(
+            workflow.contains("Line: 2 Column 1: Expected a mapping got scalar"),
+            "input={input:?}: {workflow}"
+        );
+        let action = action_error(input);
+        assert!(
+            action.contains("Line: 2 Column 1: Expected a mapping got scalar"),
+            "input={input:?}: {action}"
+        );
+    }
+}
+
+#[test]
+fn binary_and_custom_tags_match_go_yaml() {
+    let wf_bool = |value: &str| {
+        format!(
+            "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    continue-on-error: {value}\n    steps:\n      - run: echo\n"
+        )
+    };
+    let wf_num = |value: &str| {
+        format!(
+            "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: {value}\n    steps:\n      - run: echo\n"
+        )
+    };
+
+    parse_workflow(&wf_bool("!!foo yes"), false).expect("custom tag yaml-1.1 bool");
+    assert!(
+        workflow_error(&wf_bool("!!foo true"), false)
+            .contains("cannot unmarshal !!foo `true` into bool")
+    );
+    assert!(
+        workflow_error(&wf_num("!!foo 1"), false)
+            .contains("cannot unmarshal !!foo `1` into float64")
+    );
+    parse_workflow(
+        "name: !foo BAR!\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n",
+        false,
+    )
+    .expect("local tag string");
+    parse_workflow(
+        "name: ! 1\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n",
+        false,
+    )
+    .expect("non-specific tag string");
+    assert!(workflow_error(&wf_num("! 1"), false).contains("cannot unmarshal ! `1` into float64"));
+    assert!(
+        workflow_error(&wf_bool("!<tag:yaml.org,2002:str> true"), false)
+            .contains("cannot unmarshal !!str `true` into bool")
+    );
+
+    let binary_workflow = |value: &str| {
+        format!(
+            "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    env:\n      BIN: {value}\n    steps:\n      - run: echo\n"
+        )
+    };
+    let valid =
+        parse_workflow(&binary_workflow("!!binary aGVsbG8="), false).expect("valid binary env");
+    assert_eq!(valid.jobs["a"].env_map()["BIN"], "hello");
+    let multiline = parse_workflow(
+        &binary_workflow("!!binary |\n        aGVs\n        bG8="),
+        false,
+    )
+    .expect("valid multiline binary env");
+    assert_eq!(multiline.jobs["a"].env_map()["BIN"], "hello");
+
+    for invalid in ["!!binary not-base64", "!!binary //4="] {
+        let expected = if invalid.contains("//4=") {
+            "yaml: !!binary value is not valid UTF-8"
+        } else {
+            "yaml: !!binary value contains invalid base64 data"
+        };
+        let error = workflow_error(&binary_workflow(invalid), false);
+        assert!(error.contains(expected), "value={invalid:?}: {error}");
+    }
+    assert!(
+        workflow_error(&wf_num("!!binary not-base64"), false)
+            .contains("yaml: !!binary value contains invalid base64 data")
+    );
+}
+
+#[test]
 fn empty_input_reports_eof_like_go() {
     assert_eq!(parse_workflow("", false).unwrap_err().to_string(), "EOF");
     assert_eq!(

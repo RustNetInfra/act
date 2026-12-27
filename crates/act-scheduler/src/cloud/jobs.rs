@@ -110,6 +110,11 @@ pub(super) fn claim_cloud_job(
                 platforms: Vec::new(),
                 capacity: 1,
                 active_leases: std::iter::once(lease_id.clone()).collect(),
+                token_hash: None,
+                token_generation: 0,
+                revoked: false,
+                registered_at_ms: now,
+                revoked_at_ms: None,
             },
         );
         state

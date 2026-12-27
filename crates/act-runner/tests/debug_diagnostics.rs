@@ -14,6 +14,11 @@ const TEST_SHELL: &str = "cmd";
 #[cfg(not(windows))]
 const TEST_SHELL: &str = "sh";
 
+const SUPPRESSION_MESSAGE: &str = "GITHUB_TOKEN exposure suppressed because effective permissions are narrower than write-all and an opaque token cannot be narrowed per scope";
+const EXPOSURE_MESSAGE: &str = "GITHUB_TOKEN is exposed to the job";
+const NO_TOKEN_MESSAGE: &str =
+    "GITHUB_TOKEN is not exposed because no configured token is available";
+
 #[derive(Default)]
 struct RecordingSink {
     events: Mutex<Vec<LogEvent>>,
@@ -71,18 +76,15 @@ fn find_debug<'a>(events: &'a [LogEvent], message: &str) -> &'a LogEvent {
     matching[0]
 }
 
-#[tokio::test]
-async fn runner_emits_representative_debug_diagnostics_without_secret_values() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let yaml = format!(
+fn workflow_with_permissions(permissions: &str) -> String {
+    format!(
         r#"
 name: debug-wf
 on: push
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+{permissions}
     steps:
       - shell: {TEST_SHELL}
         run: echo hi
@@ -90,7 +92,23 @@ jobs:
         shell: {TEST_SHELL}
         run: echo skipped
 "#,
-    );
+    )
+}
+
+fn assert_no_token_value(events: &[LogEvent], token: &str) {
+    for event in events {
+        let serialized = serde_json::to_string(&event.extra).unwrap_or_default();
+        assert!(
+            !event.message.contains(token) && !serialized.contains(token),
+            "debug events must never contain token values: {event:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn runner_emits_representative_debug_diagnostics_without_secret_values() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let yaml = workflow_with_permissions("    permissions:\n      contents: read\n");
     let mut plan = make_plan(&yaml);
     let sink = Arc::new(RecordingSink::default());
     let mut config = config_for(&dir.path().to_string_lossy());
@@ -133,54 +151,35 @@ jobs:
     );
 
     let context_event = find_debug(&events, "Initialized expression context for job");
-    assert_eq!(context_event.extra.get("secretCount"), Some(&json!(1)));
-    find_debug(&events, "GITHUB_TOKEN is exposed to the job");
-    find_debug(&events, "Selected host environment for job");
-    find_debug(&events, "Job execution finished");
-
-    let permissions_event = find_debug(
-        &events,
-        "Effective permissions are limited to [contents: read]; a local runner cannot narrow an opaque token per scope",
+    assert_eq!(context_event.extra.get("secretCount"), Some(&json!(0)));
+    let suppression = find_debug(&events, SUPPRESSION_MESSAGE);
+    assert_eq!(
+        suppression.extra.get("event"),
+        Some(&json!("engine_job_policy"))
+    );
+    assert_eq!(suppression.extra.get("tokenExposed"), Some(&json!(false)));
+    assert_eq!(
+        suppression.extra.get("tokenSuppressionReason"),
+        Some(&json!("opaque-permissions"))
     );
     assert_eq!(
-        permissions_event.extra.get("effectivePermissions"),
+        suppression.extra.get("effectivePermissions"),
         Some(&json!({"all": "none", "scopes": {"contents": "read"}}))
     );
     assert_eq!(
-        permissions_event.extra.get("tokenExposed"),
-        Some(&json!(true))
-    );
-    assert_eq!(
-        permissions_event.extra.get("tokenNarrowingEnforced"),
+        suppression.extra.get("tokenNarrowingEnforced"),
         Some(&json!(false))
     );
+    find_debug(&events, "Selected host environment for job");
+    find_debug(&events, "Job execution finished");
 
-    for event in &events {
-        let serialized = serde_json::to_string(&event.extra).unwrap_or_default();
-        assert!(
-            !event.message.contains("super-secret-token")
-                && !serialized.contains("super-secret-token"),
-            "debug events must never contain token values: {event:?}"
-        );
-    }
+    assert_no_token_value(&events, "super-secret-token");
 }
 
 #[tokio::test]
 async fn empty_permissions_emit_suppression_diagnostics_without_token_values() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let yaml = format!(
-        r#"
-name: empty-perms
-on: push
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    permissions: {{}}
-    steps:
-      - shell: {TEST_SHELL}
-        run: echo hi
-"#,
-    );
+    let yaml = workflow_with_permissions("    permissions: {}\n");
     let mut plan = make_plan(&yaml);
     let sink = Arc::new(RecordingSink::default());
     let mut config = config_for(&dir.path().to_string_lossy());
@@ -192,33 +191,89 @@ jobs:
         .expect("plan runs");
     let events = sink.events();
 
-    let suppression = find_debug(
-        &events,
-        "GITHUB_TOKEN exposure suppressed because effective permissions allow no scopes",
-    );
+    let suppression = find_debug(&events, SUPPRESSION_MESSAGE);
     assert_eq!(suppression.extra.get("tokenExposed"), Some(&json!(false)));
     assert_eq!(
         suppression.extra.get("tokenSuppressionReason"),
-        Some(&json!("permissions"))
-    );
-    let permissions_event = find_debug(
-        &events,
-        "Effective permissions declare no scopes; GITHUB_TOKEN exposure is suppressed and an opaque local token cannot be narrowed",
+        Some(&json!("opaque-permissions"))
     );
     assert_eq!(
-        permissions_event.extra.get("effectivePermissions"),
+        suppression.extra.get("effectivePermissions"),
         Some(&json!({"all": "none", "scopes": {}}))
     );
     assert_eq!(
-        permissions_event.extra.get("tokenExposed"),
+        suppression.extra.get("tokenNarrowingEnforced"),
         Some(&json!(false))
     );
-    for event in &events {
-        let serialized = serde_json::to_string(&event.extra).unwrap_or_default();
-        assert!(
-            !event.message.contains("super-secret-token")
-                && !serialized.contains("super-secret-token"),
-            "permission diagnostics must never contain token values: {event:?}"
+    assert_no_token_value(&events, "super-secret-token");
+}
+
+#[tokio::test]
+async fn absent_and_write_all_permissions_expose_token() {
+    for permissions in ["", "    permissions: write-all\n"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let yaml = workflow_with_permissions(permissions);
+        let mut plan = make_plan(&yaml);
+        let sink = Arc::new(RecordingSink::default());
+        let mut config = config_for(&dir.path().to_string_lossy());
+        config.token = "super-secret-token".to_owned();
+        let runner = Runner::new(config).expect("runner");
+        runner
+            .run_plan(&mut plan, sink.clone())
+            .await
+            .expect("plan runs");
+        let events = sink.events();
+
+        let exposure = find_debug(&events, EXPOSURE_MESSAGE);
+        assert_eq!(
+            exposure.extra.get("event"),
+            Some(&json!("engine_job_policy"))
         );
+        assert_eq!(exposure.extra.get("tokenExposed"), Some(&json!(true)));
+        assert_eq!(
+            exposure.extra.get("tokenSource"),
+            Some(&json!("github.token"))
+        );
+        assert_eq!(
+            exposure.extra.get("tokenNarrowingEnforced"),
+            Some(&json!(false))
+        );
+        if permissions.is_empty() {
+            assert_eq!(exposure.extra.get("effectivePermissions"), None);
+        } else {
+            assert_eq!(
+                exposure.extra.get("effectivePermissions"),
+                Some(&json!({"all": "write", "scopes": {}}))
+            );
+        }
+        assert_no_token_value(&events, "super-secret-token");
     }
+}
+
+#[tokio::test]
+async fn missing_token_reports_no_token_reason() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let yaml = workflow_with_permissions("");
+    let mut plan = make_plan(&yaml);
+    let sink = Arc::new(RecordingSink::default());
+    let config = config_for(&dir.path().to_string_lossy());
+    let runner = Runner::new(config).expect("runner");
+    runner
+        .run_plan(&mut plan, sink.clone())
+        .await
+        .expect("plan runs");
+    let events = sink.events();
+
+    let event = find_debug(&events, NO_TOKEN_MESSAGE);
+    assert_eq!(event.extra.get("event"), Some(&json!("engine_job_policy")));
+    assert_eq!(event.extra.get("tokenExposed"), Some(&json!(false)));
+    assert_eq!(
+        event.extra.get("tokenSuppressionReason"),
+        Some(&json!("no-token"))
+    );
+    assert_eq!(
+        event.extra.get("tokenNarrowingEnforced"),
+        Some(&json!(false))
+    );
+    assert_eq!(event.extra.get("effectivePermissions"), None);
 }

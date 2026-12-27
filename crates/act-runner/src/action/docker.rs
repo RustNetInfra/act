@@ -3,6 +3,7 @@
 use super::*;
 use crate::container::{apply_container_options, container_options_restricted};
 use crate::context::Config;
+use serde_json::json;
 
 impl ActionStep {
     #[allow(clippy::too_many_arguments)]
@@ -157,6 +158,7 @@ impl ActionStep {
                     .map_err(|message| RunnerError::Message { message })?;
             }
         }
+        let cache_hit = prep_build.is_none();
         if let Some((tag, context, file_name, host_context)) = prep_build {
             let platform_text = rc.config.container_architecture.clone();
             let platform = parse_container_platform(&platform_text)?;
@@ -214,6 +216,19 @@ impl ActionStep {
                     .map_err(container_error)?;
             }
         }
+        logger.engine(
+            "engine_action_docker",
+            "Prepared docker action image",
+            BTreeMap::from([
+                ("image".to_owned(), serde_json::json!(image)),
+                (
+                    "forceRebuild".to_owned(),
+                    serde_json::json!(rc.config.force_rebuild),
+                ),
+                ("cacheHit".to_owned(), json!(cache_hit)),
+                ("outcome".to_owned(), serde_json::json!("success")),
+            ]),
+        );
         run_step_container(
             rc,
             &self.step,
@@ -416,10 +431,29 @@ async fn run_step_container(
         let runtime = runtime.clone().ok_or_else(|| RunnerError::Message {
             message: "container runtime is not available (no Docker-compatible daemon connection; check DOCKER_HOST or --container-daemon-socket)".to_owned(),
         })?;
-        let id = runtime
-            .create_container(&spec)
-            .await
-            .map_err(container_error)?;
+        let id = match runtime.create_container(&spec).await {
+            Ok(id) => id,
+            Err(error) => {
+                let error = container_error(error);
+                logger.engine(
+                    "engine_container",
+                    "Failed to start action container",
+                    BTreeMap::from([
+                        ("phase".to_owned(), json!("action")),
+                        ("image".to_owned(), json!(image)),
+                        (
+                            "containerName".to_owned(),
+                            json!(spec.name.as_ref().map(|name| name.as_str())),
+                        ),
+                        ("dryrun".to_owned(), json!(rc.config.dryrun)),
+                        ("reuse".to_owned(), json!(rc.config.reuse_containers)),
+                        ("outcome".to_owned(), json!("failed")),
+                        ("error".to_owned(), json!(error.to_string())),
+                    ]),
+                );
+                return Err(error);
+            }
+        };
         log_create_or_run(
             logger,
             "run",
@@ -434,6 +468,21 @@ async fn run_step_container(
             .await
             .map_err(container_error)?;
         container_id = Some(id);
+        logger.engine(
+            "engine_container",
+            "Started action container",
+            BTreeMap::from([
+                ("phase".to_owned(), json!("action")),
+                ("image".to_owned(), json!(image)),
+                (
+                    "containerName".to_owned(),
+                    json!(spec.name.as_ref().map(|name| name.as_str())),
+                ),
+                ("dryrun".to_owned(), json!(rc.config.dryrun)),
+                ("reuse".to_owned(), json!(rc.config.reuse_containers)),
+                ("outcome".to_owned(), json!("started")),
+            ]),
+        );
     } else {
         log_create_or_run(
             logger,
@@ -443,6 +492,21 @@ async fn run_step_container(
             entrypoint,
             cmd,
             spec.network_mode.as_deref().unwrap_or(""),
+        );
+        logger.engine(
+            "engine_container",
+            "Prepared action container",
+            BTreeMap::from([
+                ("phase".to_owned(), json!("action")),
+                ("image".to_owned(), json!(image)),
+                (
+                    "containerName".to_owned(),
+                    json!(spec.name.as_ref().map(|name| name.as_str())),
+                ),
+                ("dryrun".to_owned(), json!(rc.config.dryrun)),
+                ("reuse".to_owned(), json!(rc.config.reuse_containers)),
+                ("outcome".to_owned(), json!("dryrun")),
+            ]),
         );
     }
 

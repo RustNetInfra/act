@@ -244,7 +244,7 @@ jobs:
 }
 
 #[tokio::test]
-async fn explicit_empty_permissions_hide_token_and_reserved_secret() {
+async fn explicit_empty_permissions_hide_token_and_write_all_exposes_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let denied_path = dir.path().join("token-none.txt");
     let allowed_path = dir.path().join("token-ok.txt");
@@ -264,8 +264,7 @@ jobs:
         run: {denied_command}
   allowed:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    permissions: write-all
     steps:
       - shell: {TEST_SHELL}
         run: {allowed_command}

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use act_protocol::{
     ErrorBody, RunLogsResponse, RunStatusResponse, SubmitRunRequest, SubmitRunResponse,
+    WorkerListResponse, WorkerSummary, WorkerTokenRotation,
 };
 use reqwest::Client;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -172,6 +173,65 @@ impl SchedulerClient {
         let response = self
             .http
             .post(format!("{}/api/v1/runs/{run_id}/cancel", self.base_url))
+            .bearer_auth(&self.admin_token)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Lists registered workers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the scheduler rejects or cannot be reached.
+    pub async fn list_workers(&self) -> Result<WorkerListResponse, SchedulerClientError> {
+        let response = self
+            .http
+            .get(format!("{}/api/v1/workers", self.base_url))
+            .bearer_auth(&self.admin_token)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Rotates the bearer token of one worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the worker is unknown, revoked, or the scheduler
+    /// cannot be reached.
+    pub async fn rotate_worker_token(
+        &self,
+        worker_id: &str,
+    ) -> Result<WorkerTokenRotation, SchedulerClientError> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/api/v1/workers/{worker_id}/rotate-token",
+                self.base_url
+            ))
+            .bearer_auth(&self.admin_token)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Revokes one worker identity and releases its leases.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the worker is unknown or the scheduler cannot be
+    /// reached.
+    pub async fn revoke_worker(
+        &self,
+        worker_id: &str,
+    ) -> Result<WorkerSummary, SchedulerClientError> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/api/v1/workers/{worker_id}/revoke",
+                self.base_url
+            ))
             .bearer_auth(&self.admin_token)
             .send()
             .await?;

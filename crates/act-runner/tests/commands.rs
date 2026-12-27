@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use act_core::logging::{EventSink, LogEvent};
+use act_core::logging::{EventSink, LogEvent, LogLevel};
 use act_core::mask::mask_values;
 use act_runner::{
     CommandHandler, Config, EnvFileError, EnvFileTarget, RunContext, RunLogger,
@@ -26,6 +26,7 @@ impl RecordingSink {
             .lock()
             .expect("lock")
             .iter()
+            .filter(|event| event.level != LogLevel::Debug)
             .map(|event| event.message.clone())
             .collect()
     }
