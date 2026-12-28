@@ -9,7 +9,7 @@
 //!
 //! It sits beside `act-actions` and `act-artifacts` in the middle layer: it
 //! may depend on `act-core`, and must never depend on `act-runner` or
-//! `act-cli`.
+//! `act-cmd`.
 
 pub mod archive;
 pub mod bollard_runtime;

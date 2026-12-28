@@ -70,10 +70,10 @@ function Get-Property {
 
 Push-Location $root
 try {
-    Write-Output 'Building Rust act-cli...'
-    & cargo build -p act-cli --quiet
+    Write-Output 'Building Rust act-cmd...'
+    & cargo build -p act-cmd --quiet
     if ($LASTEXITCODE -ne 0) {
-        Write-Output 'FAIL: cargo build -p act-cli failed'
+        Write-Output 'FAIL: cargo build -p act-cmd failed'
         exit 1
     }
     if (-not (Test-Path -LiteralPath $RustBinary)) {

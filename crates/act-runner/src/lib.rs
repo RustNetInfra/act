@@ -8,7 +8,7 @@
 //! This crate wires the pure models from `act-workflow` to the ports in
 //! `act-container`, `act-actions`, and `act-artifacts`. It emits structured
 //! `LogEvent`s through an `EventSink` and never formats user-facing text;
-//! `act-cli` is the only crate allowed to depend on it.
+//! `act-cmd` is the only crate allowed to depend on it.
 //!
 //! S08 adds the host-mode execution MVP: workflow command and runner
 //! file-command processing, host run-step execution, plan/matrix

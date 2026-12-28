@@ -942,7 +942,7 @@ fn project_actrc_rejects_escaping_path_symlinks() {
     assert!(value_after(&run(&case, &[]), "--eventpath").is_none());
 
     // workflows file symlink: rejected, so the CLI default "./.github/workflows/"
-    // remains in effect (verified through clap in act-cli tests).
+    // remains in effect (verified through clap in act-cmd tests).
     let case = setup("--workflows foreign.yml\n");
     assert!(value_after(&run(&case, &[]), "--workflows").is_none());
 

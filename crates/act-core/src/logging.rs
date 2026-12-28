@@ -2,7 +2,7 @@
 //!
 //! The runner records what happened as [`LogEvent`] values and hands them to
 //! an [`EventSink`]; it never formats user-facing text. Text and JSON
-//! rendering live in `act-cli`.
+//! rendering live in `act-cmd`.
 
 use std::collections::BTreeMap;
 use std::fmt;

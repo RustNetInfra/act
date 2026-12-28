@@ -6,7 +6,7 @@
 split scheduler/worker mode (`act-scheduler` and `act-worker`) across twelve
 workspace crates. The design keeps pure workflow logic separate from I/O,
 exposes external systems through narrow ports, and renders all user-facing
-output for the local CLI in one place: `act-cli`.
+output for the local CLI in one place: `act-cmd`.
 
 ## Workspace crates
 
@@ -23,12 +23,12 @@ output for the local CLI in one place: `act-cli`.
 | `act-protocol` | lib | Versioned scheduler/worker wire types (`JobSpec`, leases, heartbeat, log batches, run status); pure serde data with no I/O | none |
 | `act-scheduler` | lib + bin | Control plane: workflow planning, run/job state, worker registry, evaluated label/matrix matching, leases and expiry, masked log persistence, centralized artifact/cache hosting, cloud instance lifecycle with restart reclamation, HTTP/TLS API, run client | `act-protocol`, `act-cloud`, `act-workflow`, `act-runner`, `act-artifacts`, `act-core` |
 | `act-worker` | lib + bin | Execution node agent: registration, lease/heartbeat loop, workspace materialization, single-job `act-runner` execution without local services, masked log streaming, completion reporting | `act-protocol`, `act-runner`, `act-container`, `act-core`, `act-workflow` |
-| `act-cli` | bin | Composition root: flags, `.actrc`, project files, prompts, `--list`/`--graph`/`--validate`/`--bug-report`/`--man-page`/`--watch`, runner wiring, text/JSON rendering, notices | `act-core`, `act-workflow`, `act-container`, `act-artifacts`, `act-runner` |
+| `act-cmd` | bin | Composition root: flags, `.actrc`, project files, prompts, `--list`/`--graph`/`--validate`/`--bug-report`/`--man-page`/`--watch`, runner wiring, text/JSON rendering, notices | `act-core`, `act-workflow`, `act-container`, `act-artifacts`, `act-runner` |
 
 Dependency direction:
 
 ```
-act-cli ──> act-runner
+act-cmd ──> act-runner
                │
    ┌───────────┼───────────┬────────────┬─────────────┐
    v           v           v            v             v
@@ -46,18 +46,18 @@ act-scheduler ──> act-cloud, act-runner, act-workflow, act-artifacts, act-co
 act-worker    ──> act-runner, act-container, act-core, act-workflow, act-protocol
 ```
 
-No crate depends on `act-cli`, and no cycle is permitted. `act-expr` and
+No crate depends on `act-cmd`, and no cycle is permitted. `act-expr` and
 `act-workflow` are pure: no filesystem, network, process, clock, or `tokio`
 dependencies.
 
 ## Execution data flow
 
-1. **Configuration load (`act-cli` + `act-core`)** — `.actrc` files are merged in
+1. **Configuration load (`act-cmd` + `act-core`)** — `.actrc` files are merged in
    order (platform config file, user home file, project file) before CLI arguments;
    project `.actrc` lines are restricted unless `--trust-project-actrc` is set.
    Flag values come from the canonical 84-entry option table in
-   `crates/act-cli/src/options_table.rs`.
-2. **Input and project files (`act-cli`)** — `.env`, `.input`, `.secrets`, and
+   `crates/act-cmd/src/options_table.rs`.
+2. **Input and project files (`act-cmd`)** — `.env`, `.input`, `.secrets`, and
    `.vars` files (or explicit `--env-file`, etc.) fill only missing keys; explicit
    CLI values win. Secrets resolve names from the host environment, may prompt on a
    TTY, and support a GitHub CLI token fallback.
@@ -68,7 +68,7 @@ dependencies.
    event, applies `needs` ordering, expands matrices (including include/exclude and
    CLI inclusions), and produces stages of runs. `--list`, `--graph`, and
    `--validate` stop at this layer.
-5. **Runner assembly (`act-cli` + `act-runner`)** — the CLI resolves the working
+5. **Runner assembly (`act-cmd` + `act-runner`)** — the CLI resolves the working
    directory, Docker socket/host, platforms, action cache location, network and
    container policy, mask registry, and service configuration into an immutable
    `Config`. It creates the `Runner`, attaches a `ContainerRuntime` when a daemon is
@@ -90,7 +90,7 @@ dependencies.
    Reusable workflow calls resolve local or remote workflow sources, plan
    `workflow_call`, track the call chain for cycle/depth protection, and propagate
    outputs/results.
-9. **Rendering (`act-cli`)** — the runner emits `LogEvent`s with masked fields. The
+9. **Rendering (`act-cmd`)** — the runner emits `LogEvent`s with masked fields. The
    CLI event sink renders text, colored text, or JSON lines, applies terminal
    sanitization on the non-colored path, and maps failures to exit status 1.
 
@@ -173,11 +173,11 @@ v4 block-blob uploads on S3/OSS/GCS, cache PATCH chunk uploads, and backends
 without presign such as WebDAV or local files) are relayed through the act
 gateway. `direct` mode fails startup when a required route would need the gateway.
 
-### Logging, masking, and rendering (`act-core` + `act-cli`)
+### Logging, masking, and rendering (`act-core` + `act-cmd`)
 
 `act-core` defines log levels, events, `EventSink`, and a mask registry that
 replaces secret values longest-first in both plain and structured fields. Terminal
-sanitization strips control sequences from non-colored text output. `act-cli`
+sanitization strips control sequences from non-colored text output. `act-cmd`
 formats root diagnostics as key/value text or JSON lines, formats job output with
 non-colored, colored, dry-run, debug, and raw-output prefixes, and exposes
 `--log-prefix-job-id`, `--quiet`, `--verbose`, and `--json`.
@@ -189,7 +189,7 @@ non-colored, colored, dry-run, debug, and raw-output prefixes, and exposes
 - **Immutable configuration** — configuration is assembled once into `Arc<Config>`
   and shared read-only across async tasks.
 - **Structured events over formatted strings** — the runner emits `LogEvent`s;
-  `act-cli` owns all rendering and JSON schemas.
+  `act-cmd` owns all rendering and JSON schemas.
 - **Ports at real seams** — `ContainerRuntime`, `EventSink`, `ConfigFs`,
   `HashFilesSource`, and `TraceWriter` isolate external effects; closed alternative
   sets use enums.

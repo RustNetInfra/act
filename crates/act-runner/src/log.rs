@@ -3,7 +3,7 @@
 //! The runner never formats user-facing text: it builds [`LogEvent`] values
 //! and hands them to an [`EventSink`]. Mask values registered through
 //! `::add-mask::` are kept in a [`MaskRegistry`] shared between a job's run
-//! context and the presentation formatter in `act-cli` through shared
+//! context and the presentation formatter in `act-cmd` through shared
 //! reference-counted storage.
 
 use std::collections::BTreeMap;

@@ -76,7 +76,7 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
       - name: Build binaries
-        run: cargo build -p act-cli -p act-scheduler -p act-worker --locked
+        run: cargo build -p act-cmd -p act-scheduler -p act-worker --locked
       - name: Verify version and help surface
         shell: bash
         run: |
@@ -127,7 +127,7 @@ jobs:
         working-directory: .oracle/act-src
         run: go build -trimpath -ldflags "-X main.version=0.4.0" -o ../act-go-linux-amd64 .
       - name: Build Rust act
-        run: cargo build -p act-cli --locked
+        run: cargo build -p act-cmd --locked
       - name: Prepare version baseline
         run: printf 'act version 0.4.0\n' > .oracle/version-linux.txt
       - name: Compare CLI surface

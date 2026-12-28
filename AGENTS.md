@@ -14,7 +14,7 @@ changing code, scripts, fixtures, or documentation.
 - The workspace package version and `act --version` must both report `0.4.0`.
   - The single source of truth is `[workspace.package] version` in the root
     `Cargo.toml`; every crate uses `version.workspace = true`.
-  - `crates/act-cli/src/main.rs` defines `const VERSION: &str = env!("CARGO_PKG_VERSION")`
+  - `crates/act-cmd/src/main.rs` defines `const VERSION: &str = env!("CARGO_PKG_VERSION")`
     and prints `act version <VERSION>`.
   - Update the version in the manifest (and any fixtures/assertions that pin the
     printed version) together; never hard-code a second independent version string.
@@ -26,7 +26,7 @@ changing code, scripts, fixtures, or documentation.
 Dependencies flow in a single direction and must never form a cycle:
 
 ```
-act-cli  ──>  act-runner
+act-cmd  ──>  act-runner
                  │
      ┌───────────┼───────────┬────────────┬─────────────┐
      v           v           v            v             v
@@ -53,7 +53,7 @@ act-worker    ──> act-runner, act-container, act-core, act-workflow, act-pro
 | `act-runner` | lib | Execution engine: contexts, expressions, jobs, steps, workflow commands, post steps, host/container environments, services, reusable workflows | `act-core`, `act-expr`, `act-workflow`, `act-container`, `act-actions`, `act-artifacts` |
 | `act-scheduler` | lib + bin | Split-mode control plane: planning, run/job state, worker registry, leases, masked logs, artifact/cache hosting, cloud instance lifecycle | `act-protocol`, `act-cloud`, `act-workflow`, `act-runner`, `act-artifacts`, `act-core` |
 | `act-worker` | lib + bin | Split-mode worker: registration, lease loop, workspace setup, single-job execution, log streaming | `act-protocol`, `act-runner`, `act-container`, `act-core`, `act-workflow` |
-| `act-cli` | bin | Composition root (`clap`, `.actrc`/env, project files, prompts, operations, log formatting) | `act-core`, `act-workflow`, `act-container`, `act-artifacts`, `act-runner` |
+| `act-cmd` | bin | Composition root (`clap`, `.actrc`/env, project files, prompts, operations, log formatting) | `act-core`, `act-workflow`, `act-container`, `act-artifacts`, `act-runner` |
 
 Rules:
 
@@ -69,9 +69,9 @@ Rules:
 - Express invariants with newtypes rather than comments or runtime re-validation
   (`Expression`, `Platform`, `Shell`, `MaskedString`, `ActionRef`, and similar).
 - Library crates define their own error enums with `thiserror` and implement
-  `std::error::Error`. `anyhow` is allowed only in `act-cli` and in tests.
+  `std::error::Error`. `anyhow` is allowed only in `act-cmd` and in tests.
 - The runner emits structured `LogEvent`s through an `EventSink`; it never formats
-  user-facing text. `act-cli` is the only place that renders text or JSON output.
+  user-facing text. `act-cmd` is the only place that renders text or JSON output.
 - Configuration is immutable once assembled (`Arc<Config>`). No global mutable state,
   no `lazy_static`/`OnceLock` singletons.
 - Keep public APIs minimal: expose only what another crate actually needs; default to

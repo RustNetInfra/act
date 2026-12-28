@@ -40,9 +40,6 @@ jobs:
             exit 1
           fi
 
-          # act-cli is intentionally omitted: crates.io already has an unrelated
-          # `act-cli` crate owned by another project, so this workspace cannot
-          # publish that package name.
           crates=(
             act-expr
             act-core
@@ -55,6 +52,7 @@ jobs:
             act-runner
             act-worker
             act-scheduler
+            act-cmd
           )
 
           user_agent="act-release (https://github.com/RustNetInfra/act)"
@@ -115,4 +113,3 @@ jobs:
             echo "::endgroup::"
           done
 
-          echo "Skipped act-cli: package name is already owned by an unrelated crates.io project."

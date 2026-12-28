@@ -6,6 +6,11 @@ uses semantic versioning for its public CLI and wire behavior.
 
 ## [Unreleased]
 
+### Changed
+
+- Renamed the CLI crate package from `act-cli` to `act-cmd` for crates.io
+  publication; the binary remains `act`.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

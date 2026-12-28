@@ -68,7 +68,7 @@ macOS builds are currently not part of the release; build from source instead.
 Or build from source (Rust 1.100.1, pinned in `rust-toolchain.toml`):
 
 ```bash
-cargo build --release -p act-cli
+cargo build --release -p act-cmd
 ```
 
 ### 2. Run your first workflow
@@ -149,7 +149,7 @@ pools, SSH key and metadata details, reverse tunnels, and current limitations.
 
 ```mermaid
 flowchart TB
-  CLI[act-cli<br/>CLI & operations] --> RUN[act-runner<br/>execution engine]
+  CLI[act-cmd<br/>CLI & operations] --> RUN[act-runner<br/>execution engine]
   SCH[act-scheduler<br/>control plane] --> PROTO[act-protocol<br/>wire types]
   SCH --> CLOUD[act-cloud<br/>cloud targets & providers]
   SCH --> WF[act-workflow<br/>models & planner]
@@ -185,9 +185,9 @@ flowchart TB
 | `act-cloud` | Cloud `runs-on` grammar/config resolution, AK/SK credential adapters, Aliyun/AWS/GCP/Tencent provisioning |
 | `act-scheduler` | Split-mode control plane: planning, fenced leases, host pools, cloud orchestration, shared services |
 | `act-worker` | Execution agent: HTTP lease loop or `--stdio` SSH transport, workspaces, and log streaming |
-| `act-cli` | Binary composition root: flags, configuration loading, operations, log rendering |
+| `act-cmd` | Binary composition root: flags, configuration loading, operations, log rendering |
 
-Dependencies flow inward without cycles: `act-cli` depends on `act-runner` and the
+Dependencies flow inward without cycles: `act-cmd` depends on `act-runner` and the
 library crates it wires together; `act-runner` depends on the other library crates;
 pure crates sit below. See [docs/architecture.md](docs/architecture.md) for the
 dependency graph and data flow.

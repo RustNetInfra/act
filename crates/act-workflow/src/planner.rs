@@ -3,7 +3,7 @@
 //! The planner turns validated [`Workflow`] models into [`Plan`] values: an
 //! ordered list of [`Stage`]s, each holding [`Run`]s that may execute in
 //! parallel. It performs no filesystem, network, clock, or process I/O;
-//! loading workflow files belongs to the composition root (`act-cli`).
+//! loading workflow files belongs to the composition root (`act-cmd`).
 //!
 //! Determinism: jobs are iterated in sorted job-id order (via `BTreeMap`),
 //! making stage membership and run order within a stage reproducible.

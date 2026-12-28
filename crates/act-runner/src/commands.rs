@@ -2,7 +2,7 @@
 //!
 //! Commands and environment-file entries mutate [`RunContext`] state and
 //! report what happened as structured log events; formatting and masking
-//! remain in `act-cli`.
+//! remain in `act-cmd`.
 
 use std::collections::BTreeMap;
 use std::fs;
