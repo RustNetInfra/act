@@ -48,10 +48,10 @@ end-to-end scripts.
 
 Please use the GitHub issue templates:
 
-- [Bug report](https://github.com/lazhenyi/act/issues/new?template=bug_report.yml) —
+- [Bug report](https://github.com/RustNetInfra/act/issues/new?template=bug_report.yml) —
   include the workflow YAML, the output of `act --version` and `act --bug-report`,
   and a minimal reproduction. Remove secrets before posting logs.
-- [Feature request](https://github.com/lazhenyi/act/issues/new?template=feature_request.yml)
+- [Feature request](https://github.com/RustNetInfra/act/issues/new?template=feature_request.yml)
   — describe the problem you want solved and the workflow you are trying to run.
 
 For security issues, follow [SECURITY.md](SECURITY.md) instead of opening a public

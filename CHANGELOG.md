@@ -71,6 +71,6 @@ uses semantic versioning for its public CLI and wire behavior.
 
 - Debian, RPM, and Arch Linux release packages.
 
-[0.4.0]: https://github.com/lazhenyi/act/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/lazhenyi/act/releases/tag/v0.3.0
-[0.2.91]: https://github.com/lazhenyi/act/releases/tag/v0.2.91
+[0.4.0]: https://github.com/RustNetInfra/act/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/RustNetInfra/act/releases/tag/v0.3.0
+[0.2.91]: https://github.com/RustNetInfra/act/releases/tag/v0.2.91

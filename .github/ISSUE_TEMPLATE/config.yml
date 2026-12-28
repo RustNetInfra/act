@@ -1,11 +1,11 @@
 blank_issues_enabled: true
 contact_links:
   - name: Documentation
-    url: https://github.com/lazhenyi/act/tree/main/docs
+    url: https://github.com/RustNetInfra/act/tree/main/docs
     about: Architecture, CLI reference, testing, and known limitations.
   - name: Latest release
-    url: https://github.com/lazhenyi/act/releases/latest
+    url: https://github.com/RustNetInfra/act/releases/latest
     about: Download packages, checksums, and release notes.
   - name: Security policy
-    url: https://github.com/lazhenyi/act/blob/main/SECURITY.md
+    url: https://github.com/RustNetInfra/act/blob/main/SECURITY.md
     about: Report security vulnerabilities privately.

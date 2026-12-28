@@ -96,7 +96,7 @@ for spec in "${EXTRA_BINARIES[@]}"; do
 done
 EXTRA_BINARIES=("${RESOLVED_EXTRA_BINARIES[@]}")
 MAINTAINER="ZhenYi <434836402@qq.com>"
-PACKAGE_URL="https://github.com/lazhenyi/act"
+PACKAGE_URL="https://github.com/RustNetInfra/act"
 
 mkdir -p "$OUT_DIR"
 OUT_DIR_ABS="$(cd "$OUT_DIR" && pwd)"

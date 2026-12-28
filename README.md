@@ -1,7 +1,7 @@
 # act
 
-[![CI](https://github.com/lazhenyi/act/actions/workflows/ci.yml/badge.svg)](https://github.com/lazhenyi/act/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/lazhenyi/act)](https://github.com/lazhenyi/act/releases/latest)
+[![CI](https://github.com/RustNetInfra/act/actions/workflows/ci.yml/badge.svg)](https://github.com/RustNetInfra/act/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/RustNetInfra/act)](https://github.com/RustNetInfra/act/releases/latest)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.100.1-orange.svg)](rust-toolchain.toml)
 
@@ -51,7 +51,7 @@ debug CI without pushing a commit.
 
 ### 1. Install
 
-Download the package for your platform from the [latest release](https://github.com/lazhenyi/act/releases/latest):
+Download the package for your platform from the [latest release](https://github.com/RustNetInfra/act/releases/latest):
 
 | Platform | Package | Install |
 | --- | --- | --- |
@@ -221,10 +221,10 @@ differential runs, release packaging, and fixture snapshot refresh. See
 Contributions, bug reports, and feature requests are welcome:
 
 - Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
-- [Report a bug](https://github.com/lazhenyi/act/issues/new?template=bug_report.yml)
-  or [request a feature](https://github.com/lazhenyi/act/issues/new?template=feature_request.yml).
+- [Report a bug](https://github.com/RustNetInfra/act/issues/new?template=bug_report.yml)
+  or [request a feature](https://github.com/RustNetInfra/act/issues/new?template=feature_request.yml).
 - Report security issues privately as described in [SECURITY.md](SECURITY.md).
-- Questions and ideas: open a [GitHub Issue](https://github.com/lazhenyi/act/issues).
+- Questions and ideas: open a [GitHub Issue](https://github.com/RustNetInfra/act/issues).
 
 If `act` helps your workflow, consider giving the project a ⭐.
 
