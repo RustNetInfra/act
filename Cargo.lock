@@ -38,7 +38,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "act-cli"
+name = "act-cloud"
+version = "0.4.0"
+dependencies = [
+ "act-workflow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "hmac 0.13.0",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "act-cmd"
 version = "0.4.0"
 dependencies = [
  "act-artifacts",
@@ -56,24 +74,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
-]
-
-[[package]]
-name = "act-cloud"
-version = "0.4.0"
-dependencies = [
- "act-workflow",
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "hmac 0.13.0",
- "reqwest",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.3",
- "thiserror",
- "tokio",
 ]
 
 [[package]]

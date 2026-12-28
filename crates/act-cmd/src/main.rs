@@ -7,8 +7,8 @@
 //! as text or `--json`. It presents results and owns no business logic;
 //! anything worth asserting in a test belongs in a library crate.
 //!
-//! Dependencies point inward: `act-cli` may depend on any `act-*` library, and
-//! nothing depends on `act-cli`.
+//! Dependencies point inward: `act-cmd` may depend on any `act-*` library, and
+//! nothing depends on `act-cmd`.
 
 mod actrc;
 mod bug_report;

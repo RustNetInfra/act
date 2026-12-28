@@ -1,6 +1,6 @@
 //! Text and JSON rendering for structured log events.
 //!
-//! Formatters live only in `act-cli`; library crates emit [`LogEvent`] values
+//! Formatters live only in `act-cmd`; library crates emit [`LogEvent`] values
 //! and never format user-facing text. `TextFormatter` renders job-prefixed
 //! lines with optional ANSI colors; `JsonFormatter` renders flat JSON lines.
 //! Text output masks first and then applies [`sanitize_terminal`] to the
