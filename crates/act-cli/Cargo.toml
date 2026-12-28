@@ -4,6 +4,7 @@ description = "Composition root for the act binary: CLI parsing, configuration, 
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "act"

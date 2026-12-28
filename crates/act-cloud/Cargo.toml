@@ -3,6 +3,7 @@ name = "act-cloud"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+repository.workspace = true
 description = "Cloud runner target resolution, credential adapters, and provider provisioning."
 [dependencies]
 act-workflow.workspace = true

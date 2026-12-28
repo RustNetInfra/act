@@ -4,6 +4,7 @@ description = "ContainerRuntime port, bollard Docker adapter, and host execution
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true

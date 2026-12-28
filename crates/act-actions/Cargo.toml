@@ -4,6 +4,7 @@ description = "Local and remote action resolution, gix fetching, and the action 
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+repository.workspace = true
 
 [dependencies]
 gix = { workspace = true, features = ["blocking-http-transport-reqwest-rust-tls"] }

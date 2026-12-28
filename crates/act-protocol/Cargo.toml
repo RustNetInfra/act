@@ -3,6 +3,7 @@ name = "act-protocol"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+repository.workspace = true
 description = "Versioned control-plane protocol types for scheduler and worker nodes."
 
 [dependencies]

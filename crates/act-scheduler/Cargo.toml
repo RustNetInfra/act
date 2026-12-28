@@ -3,6 +3,7 @@ name = "act-scheduler"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+repository.workspace = true
 description = "Control-plane scheduler that plans runs and dispatches jobs to worker nodes."
 
 [[bin]]

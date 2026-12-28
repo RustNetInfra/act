@@ -4,6 +4,7 @@ description = "Shared vocabulary: errors, configuration model, structured log ev
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+repository.workspace = true
 
 [dependencies]
 chrono.workspace = true

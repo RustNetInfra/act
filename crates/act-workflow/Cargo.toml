@@ -4,6 +4,7 @@ description = "Workflow and action models, schema validation, planner, and workf
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+repository.workspace = true
 
 [dependencies]
 act-expr.workspace = true

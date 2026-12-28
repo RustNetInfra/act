@@ -1,0 +1,92 @@
+name: Publish crates.io
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-crates-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Publish workspace crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Publish crates in dependency order
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_TOKEN secret is not available to this workflow" >&2
+            exit 1
+          fi
+
+          # act-cli is intentionally omitted: crates.io already has an unrelated
+          # `act-cli` crate owned by another project, so this workspace cannot
+          # publish that package name.
+          crates=(
+            act-expr
+            act-core
+            act-protocol
+            act-container
+            act-actions
+            act-workflow
+            act-cloud
+            act-artifacts
+            act-runner
+            act-worker
+            act-scheduler
+          )
+
+          user_agent="act-release (https://github.com/RustNetInfra/act)"
+          for crate in "${crates[@]}"; do
+            version=$(cargo metadata --no-deps --format-version 1 \
+              | jq -r --arg n "$crate" '.packages[] | select(.name == $n) | .version')
+            echo "::group::${crate} ${version}"
+
+            if curl -fsS -A "$user_agent" \
+              "https://crates.io/api/v1/crates/${crate}/${version}" >/dev/null; then
+              echo "${crate} ${version} is already published; skipping"
+            else
+              cargo publish -p "$crate" --locked
+              ready=0
+              for _ in $(seq 1 60); do
+                if curl -fsS -A "$user_agent" \
+                  "https://crates.io/api/v1/crates/${crate}/${version}" >/dev/null; then
+                  ready=1
+                  break
+                fi
+                sleep 5
+              done
+              if [ "$ready" -ne 1 ]; then
+                echo "timed out waiting for ${crate} ${version} to appear on crates.io" >&2
+                exit 1
+              fi
+              # Allow the sparse registry index to expose the new version before
+              # publishing crates that depend on it.
+              sleep 10
+            fi
+
+            echo "::endgroup::"
+          done
+
+          echo "Skipped act-cli: package name is already owned by an unrelated crates.io project."
