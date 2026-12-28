@@ -6,12 +6,12 @@ changing code, scripts, fixtures, or documentation.
 ## Project overview
 
 - This repository is a Rust implementation of a local GitHub Actions runner, exposing
-  the `act` binary. Release version `0.3.0` implements the `act` 0.2.91 CLI
+  the `act` binary. Release version `0.4.0` implements the `act` 0.2.91 CLI
   surface plus additive remote-storage, forge, and cache-lifecycle flags (85 flags total), the
   `--list`/`--graph`/`--validate`/`--bug-report`/`--man-page`/`--watch` operations,
   project-file configuration, host and container execution, actions, reusable
   workflows, and artifact/cache services.
-- The workspace package version and `act --version` must both report `0.3.0`.
+- The workspace package version and `act --version` must both report `0.4.0`.
   - The single source of truth is `[workspace.package] version` in the root
     `Cargo.toml`; every crate uses `version.workspace = true`.
   - `crates/act-cli/src/main.rs` defines `const VERSION: &str = env!("CARGO_PKG_VERSION")`
