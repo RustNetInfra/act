@@ -20,7 +20,7 @@ jobs:
   publish:
     name: Publish workspace crates
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
     steps:
@@ -67,7 +67,33 @@ jobs:
               "https://crates.io/api/v1/crates/${crate}/${version}" >/dev/null; then
               echo "${crate} ${version} is already published; skipping"
             else
-              cargo publish -p "$crate" --locked
+              attempts=0
+              while true; do
+                attempts=$((attempts + 1))
+                if cargo publish -p "$crate" --locked > /tmp/cargo-publish.log 2>&1; then
+                  cat /tmp/cargo-publish.log
+                  break
+                fi
+                cat /tmp/cargo-publish.log
+                if [ "$attempts" -ge 20 ]; then
+                  echo "giving up on ${crate} after ${attempts} attempts" >&2
+                  exit 1
+                fi
+                if ! grep -q "Too Many Requests" /tmp/cargo-publish.log; then
+                  exit 1
+                fi
+                wait_seconds=300
+                reset=$(sed -n 's/.*try again after \(.*\) GMT.*/\1/p' /tmp/cargo-publish.log | head -1)
+                if [ -n "$reset" ]; then
+                  reset_epoch=$(date -u -d "${reset} GMT" +%s 2>/dev/null || true)
+                  now_epoch=$(date -u +%s)
+                  if [ -n "$reset_epoch" ] && [ "$reset_epoch" -gt "$now_epoch" ]; then
+                    wait_seconds=$((reset_epoch - now_epoch + 15))
+                  fi
+                fi
+                echo "crates.io rate limited ${crate}; waiting ${wait_seconds}s before retry (attempt ${attempts})"
+                sleep "$wait_seconds"
+              done
               ready=0
               for _ in $(seq 1 60); do
                 if curl -fsS -A "$user_agent" \
