@@ -134,6 +134,7 @@ dependencies = [
  "async-trait",
  "gix",
  "gix-transport",
+ "libc",
  "regex",
  "serde_json",
  "tar",

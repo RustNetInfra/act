@@ -45,6 +45,7 @@ getrandom = "0.4"
 gix = "0.91"
 hmac = "0.12"
 httpdate = "1.0"
+libc = "0.2"
 fs2 = "0.4"
 opendal = { version = "0.60.0", default-features = false, features = [
     "executors-tokio",
