@@ -1303,9 +1303,12 @@ pub(crate) async fn execute_host_command(
     process.stdout(Stdio::piped());
     process.stderr(Stdio::piped());
     process.kill_on_drop(true);
+    configure_process_group(&mut process);
     let mut child = process.spawn().map_err(|error| RunnerError::Message {
         message: error.to_string(),
     })?;
+    let pid = child.id();
+    let mut process_guard = HostProcessGuard::new(pid);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
@@ -1378,8 +1381,8 @@ pub(crate) async fn execute_host_command(
         if let Some(deadline) = deadline
             && Instant::now() >= deadline
         {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_process(&mut child, pid).await;
+            process_guard.disarm();
             return Err(RunnerError::Message {
                 message: "this step has been cancelled: signal: killed".to_owned(),
             });
@@ -1405,8 +1408,8 @@ pub(crate) async fn execute_host_command(
                 let keep_running = matches!(keep, Ok(true));
                 logger.info(format!("Result condition keepStepRunning={keep_running}"));
                 if !keep_running || keep.is_err() {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    terminate_process(&mut child, pid).await;
+                    process_guard.disarm();
                     return Err(RunnerError::Message {
                         message: "this step has been cancelled: signal: killed".to_owned(),
                     });
@@ -1428,10 +1431,13 @@ pub(crate) async fn execute_host_command(
     if let Some(deadline) = deadline
         && Instant::now() >= deadline
     {
+        terminate_process(&mut child, pid).await;
+        process_guard.disarm();
         return Err(RunnerError::Message {
             message: "this step has been cancelled: signal: killed".to_owned(),
         });
     }
+    process_guard.disarm();
     match status {
         Some(exit) if exit.success() => Ok(()),
         Some(exit) => Err(RunnerError::Message {
@@ -1444,6 +1450,69 @@ pub(crate) async fn execute_host_command(
             message: "process did not exit".to_owned(),
         }),
     }
+}
+
+/// Kills the spawned process group if the execution future is dropped or
+/// returns before the process tree is explicitly terminated.
+struct HostProcessGuard {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+
+impl HostProcessGuard {
+    fn new(pid: Option<u32>) -> Self {
+        #[cfg(not(unix))]
+        let _ = pid;
+        Self {
+            #[cfg(unix)]
+            pgid: pid.and_then(|pid| i32::try_from(pid).ok()),
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for HostProcessGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // SAFETY: `kill` requires no pointer or memory preconditions; a
+            // negative PID targets the process group created at spawn.
+            let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Places the shell in its own process group on Unix so cancellation can
+/// signal the whole tree rather than only the direct child.
+#[cfg(unix)]
+fn configure_process_group(process: &mut Command) {
+    process.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_process_group(_process: &mut Command) {}
+
+/// Kills the spawned process tree and reaps the direct child.
+#[cfg(unix)]
+async fn terminate_process(child: &mut tokio::process::Child, pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // SAFETY: `kill` requires no pointer or memory preconditions; a negative
+        // PID targets the process group created by `configure_process_group`.
+        // Failure (for example ESRCH when the group already exited) is harmless.
+        let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    }
+    let _ = child.wait().await;
+}
+
+#[cfg(not(unix))]
+async fn terminate_process(child: &mut tokio::process::Child, _pid: Option<u32>) {
+    let _ = child.kill().await;
 }
 
 pub(crate) fn setup_shell(rc: &mut RunContext, step: &mut Step, env: &BTreeMap<String, String>) {
@@ -1531,5 +1600,70 @@ pub fn matrix_value_to_json(value: &Value) -> serde_json::Value {
                 .collect(),
         ),
         Value::Struct { .. } | Value::Pointer { .. } => serde_json::Value::Null,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Duration;
+
+    use super::{configure_process_group, terminate_process};
+    use tokio::process::Command;
+
+    fn process_exists(pid: u32) -> bool {
+        // SAFETY: `kill` requires no pointer or memory preconditions; signal 0
+        // only probes for the existence of the process.
+        unsafe {
+            libc::kill(pid as i32, 0) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+
+    #[tokio::test]
+    async fn terminating_host_process_kills_descendants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_path = dir.path().join("grandchild.pid");
+        let mut process = Command::new("sh");
+        process
+            .arg("-c")
+            .arg(format!(
+                "sleep 30 & echo $! > '{}'; wait",
+                pid_path.display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        configure_process_group(&mut process);
+        let mut child = process.spawn().expect("spawn shell");
+        let pid = child.id();
+
+        let mut grandchild = None;
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(&pid_path)
+                && let Ok(value) = text.trim().parse::<u32>()
+            {
+                grandchild = Some(value);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let grandchild = grandchild.expect("grandchild pid written");
+        assert!(process_exists(grandchild));
+
+        terminate_process(&mut child, pid).await;
+
+        let mut gone = false;
+        for _ in 0..200 {
+            if !process_exists(grandchild) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            gone,
+            "grandchild process {grandchild} survived cancellation"
+        );
     }
 }
