@@ -6,10 +6,17 @@ uses semantic versioning for its public CLI and wire behavior.
 
 ## [Unreleased]
 
+## [0.4.1] - 2027-01-02
+
 ### Changed
 
 - Renamed the CLI crate package from `act-cli` to `act-cmd` for crates.io
   publication; the binary remains `act`.
+
+### Fixed
+
+- Cancelling or timing out a host step now terminates the entire step process
+  group on Unix instead of leaving descendant processes running.
 
 ## [0.4.0] - 2026-12-28
 
@@ -76,6 +83,7 @@ uses semantic versioning for its public CLI and wire behavior.
 
 - Debian, RPM, and Arch Linux release packages.
 
+[0.4.1]: https://github.com/RustNetInfra/act/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/RustNetInfra/act/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/RustNetInfra/act/releases/tag/v0.3.0
 [0.2.91]: https://github.com/RustNetInfra/act/releases/tag/v0.2.91

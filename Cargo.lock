@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "act-actions"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "gix",
  "tar",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "act-artifacts"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "act-core",
  "axum",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "act-cloud"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "act-workflow",
  "async-trait",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "act-cmd"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "act-artifacts",
  "act-container",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "act-container"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "act-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "serde",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "act-expr"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde_json",
  "thiserror",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "act-protocol"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "act-runner"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "act-actions",
  "act-artifacts",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "act-scheduler"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "act-artifacts",
  "act-cloud",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "act-worker"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "act-container",
  "act-core",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "act-workflow"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "act-expr",
  "base64 0.22.1",

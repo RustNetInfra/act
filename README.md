@@ -55,11 +55,11 @@ Download the package for your platform from the [latest release](https://github.
 
 | Platform | Package | Install |
 | --- | --- | --- |
-| Debian / Ubuntu x86_64 | `act_0.4.0_amd64.deb` | `sudo dpkg -i act_0.4.0_amd64.deb` |
-| Debian / Ubuntu arm64 | `act_0.4.0_arm64.deb` | `sudo dpkg -i act_0.4.0_arm64.deb` |
-| Fedora / RHEL x86_64 | `act-0.4.0-1.x86_64.rpm` | `sudo rpm -i act-0.4.0-1.x86_64.rpm` |
-| Arch Linux x86_64 | `act-0.4.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U act-0.4.0-1-x86_64.pkg.tar.zst` |
-| Linux archive / Windows zip | `act-0.4.0-linux-*.tar.gz`, `act-0.4.0-windows-x86_64.zip` | Extract and run `act` |
+| Debian / Ubuntu x86_64 | `act_0.4.1_amd64.deb` | `sudo dpkg -i act_0.4.1_amd64.deb` |
+| Debian / Ubuntu arm64 | `act_0.4.1_arm64.deb` | `sudo dpkg -i act_0.4.1_arm64.deb` |
+| Fedora / RHEL x86_64 | `act-0.4.1-1.x86_64.rpm` | `sudo rpm -i act-0.4.1-1.x86_64.rpm` |
+| Arch Linux x86_64 | `act-0.4.1-1-x86_64.pkg.tar.zst` | `sudo pacman -U act-0.4.1-1-x86_64.pkg.tar.zst` |
+| Linux archive / Windows zip | `act-0.4.1-linux-*.tar.gz`, `act-0.4.1-windows-x86_64.zip` | Extract and run `act` |
 
 Every release asset has a matching `.sha256` file, and all assets are listed in
 `SHA256SUMS`. Linux packages are published for both `x86_64` and `aarch64`.
@@ -94,7 +94,7 @@ act --list-options
 On Windows, use `.\target\release\act.exe`. See [docs/cli.md](docs/cli.md) for the
 full CLI reference, configuration files, and log formats.
 
-`act --version` reports `act version 0.4.0`; the command-line surface tracks the
+`act --version` reports `act version 0.4.1`; the command-line surface tracks the
 `act` 0.2.91 compatibility oracle plus additive flags.
 
 ## ☁️ Split mode and cloud runners

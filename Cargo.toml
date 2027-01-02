@@ -16,22 +16,22 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license-file = "LICENSE"
 repository = "https://github.com/RustNetInfra/act"
 
 [workspace.dependencies]
-act-actions = { version = "0.4.0", path = "crates/act-actions" }
-act-cloud = { version = "0.4.0", path = "crates/act-cloud" }
-act-artifacts = { version = "0.4.0", path = "crates/act-artifacts" }
-act-container = { version = "0.4.0", path = "crates/act-container" }
-act-core = { version = "0.4.0", path = "crates/act-core" }
-act-expr = { version = "0.4.0", path = "crates/act-expr" }
-act-protocol = { version = "0.4.0", path = "crates/act-protocol" }
-act-runner = { version = "0.4.0", path = "crates/act-runner" }
-act-worker = { version = "0.4.0", path = "crates/act-worker" }
-act-workflow = { version = "0.4.0", path = "crates/act-workflow" }
+act-actions = { version = "0.4.1", path = "crates/act-actions" }
+act-cloud = { version = "0.4.1", path = "crates/act-cloud" }
+act-artifacts = { version = "0.4.1", path = "crates/act-artifacts" }
+act-container = { version = "0.4.1", path = "crates/act-container" }
+act-core = { version = "0.4.1", path = "crates/act-core" }
+act-expr = { version = "0.4.1", path = "crates/act-expr" }
+act-protocol = { version = "0.4.1", path = "crates/act-protocol" }
+act-runner = { version = "0.4.1", path = "crates/act-runner" }
+act-worker = { version = "0.4.1", path = "crates/act-worker" }
+act-workflow = { version = "0.4.1", path = "crates/act-workflow" }
 async-trait = "0.1.92"
 axum = "0.8"
 base64 = "0.22.1"
